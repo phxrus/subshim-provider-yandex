@@ -13,9 +13,9 @@ description = "Yandex Music provider for subshim"
 readme = "README.md"
 requires-python = ">=3.12"
 license = {text = "MIT"}
-authors = [{name = "Subshim contributors", email = "team@subshim.example"}]
+authors = [{name = "Subshim Team", email = "phxrus@users.noreply.github.com"}]
 classifiers = [
-    "Development Status :: 2 - PreAlpha",
+    "Development Status :: 2 - Pre-Alpha",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3.12",
@@ -24,9 +24,11 @@ classifiers = [
 ]
 dependencies = ["httpx>=0.27.0", "subshim>=0.2.0"]
 
-# Temporary until subshim 0.2.0 is on PyPI - remove this block and re-lock then.
-[tool.uv.sources]
-subshim = { git = "https://github.com/phxrus/subshim.git", rev = "4ddc0edd250f7f82f088fe9b22bb44fb61f46ec8" }
+[project.urls]
+Homepage = "https://github.com/phxrus/subshim-provider-yandex"
+Repository = "https://github.com/phxrus/subshim-provider-yandex"
+Issues = "https://github.com/phxrus/subshim-provider-yandex/issues"
+Changelog = "https://github.com/phxrus/subshim/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 "subshim-plugin-api-1" = []
