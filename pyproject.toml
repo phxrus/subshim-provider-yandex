@@ -22,7 +22,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Multimedia :: Sound/Audio :: Players",
 ]
-dependencies = ["subshim", "httpx>=0.27.0"]
+dependencies = ["httpx>=0.27.0", "subshim @ git+https://github.com/phxrus/subshim.git"]
 
 [project.optional-dependencies]
 "subshim-plugin-api-1" = []
