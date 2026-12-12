@@ -1,0 +1,125 @@
+"""Yandex Music API клиент."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+BASE_URL = "https://api.music.yandex.net"
+_COVER_URL_TEMPLATE = "https://avatars.yandex.net/get-music-cover/{cover_uri}/{size}"
+
+
+class YandexAPIError(Exception):
+    """Ошибка Yandex Music API."""
+
+    def __init__(self, message: str, code: int | None = None) -> None:
+        self.message = message
+        self.code = code
+        super().__init__(message)
+
+
+class YandexAPI:
+    """Клиент Yandex Music API."""
+
+    def __init__(self, token: str, *, client: httpx.AsyncClient | None = None) -> None:
+        self.token = token
+        self._owns_client = client is None
+        if client is None:
+            self._client = httpx.AsyncClient(
+                timeout=30,
+                follow_redirects=True,
+                headers={
+                    "Authorization": f"OAuth {token}",
+                    "User-Agent": "Subshim/0.1.0",
+                    "X-Yandex-Music-Client": "YandexMusicAndroid/6.05.0",
+                },
+            )
+        else:
+            self._client = client
+
+    async def close(self) -> None:
+        """Закрыть клиент, если он был создан внутри."""
+        if self._owns_client:
+            await self._client.aclose()
+
+    def _cover_url(self, cover_uri: str, *, size: str = "1000x1000") -> str:
+        if "{size}" in cover_uri:
+            replaced = cover_uri.replace("{size}", size)
+            return f"https://avatars.yandex.net/get-music-cover/{replaced}"
+        return _COVER_URL_TEMPLATE.format(cover_uri=cover_uri, size=size)
+
+    async def _request(
+        self, path: str, *, params: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        url = f"{BASE_URL}{path}"
+        response = await self._client.get(url, params=params)
+        if response.status_code != 200:
+            raise YandexAPIError(
+                f"Yandex API error {response.status_code}", response.status_code
+            )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise YandexAPIError(f"Invalid JSON: {exc}", response.status_code) from exc
+        if "error" in data:
+            error = data["error"] if isinstance(data["error"], dict) else {}
+            raise YandexAPIError(
+                error.get("message", "Yandex API error"),
+                error.get("code", response.status_code),
+            )
+        return data  # type: ignore[no-any-return]
+
+    async def search_tracks(
+        self, query: str, *, page: int = 0, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Поиск треков. Возвращает список сырых dict (режем limit)."""
+        data = await self._request(
+            "/search",
+            params={
+                "text": query,
+                "type": "track",
+                "page": page,
+                "nocorrect": "true",
+            },
+        )
+        items = data.get("result", {}).get("tracks", {}).get("items", [])
+        if not isinstance(items, list):
+            return []
+        return items[:limit]
+
+    async def get_track(self, track_id: str) -> dict[str, Any] | None:
+        """Получить трек по ID. result — список (один элемент), None если пусто/404."""
+        try:
+            data = await self._request(f"/tracks/{track_id}")
+        except YandexAPIError as exc:
+            if exc.code == 404:
+                return None
+            raise
+        result = data.get("result")
+        if isinstance(result, list) and result:
+            return result[0]  # type: ignore[no-any-return]
+        return None
+
+    async def get_download_info(self, track_id: str) -> list[dict[str, Any]]:
+        """Получить варианты скачивания. 404/пусто -> [] (не падать)."""
+        try:
+            data = await self._request(f"/tracks/{track_id}/download-info")
+        except YandexAPIError as exc:
+            if exc.code == 404:
+                return []
+            raise
+        result = data.get("result")
+        if isinstance(result, list):
+            return result
+        return []
+
+    async def get_cover(self, cover_uri: str, *, size: str = "1000x1000") -> bytes:
+        """Получить обложку альбома байтами."""
+        url = self._cover_url(cover_uri, size=size)
+        response = await self._client.get(url)
+        if response.status_code != 200:
+            raise YandexAPIError(
+                f"Cover error {response.status_code}", response.status_code
+            )
+        return response.content
