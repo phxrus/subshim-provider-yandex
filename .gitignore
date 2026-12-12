@@ -1,0 +1,36 @@
+# Config and secrets
+config.yaml
+.env
+.env.*
+!.env.example
+
+# Virtual environment
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+**/__pycache__/
+src/subshim_provider_yandex/_version.py
+
+# Tool caches
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# Data and build
+data/
+*.egg-info/
+dist/
+build/
+htmlcov/
+.coverage
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Runtime media cache
+/downloads/
