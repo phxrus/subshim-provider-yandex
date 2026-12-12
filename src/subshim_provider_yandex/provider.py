@@ -1,58 +1,405 @@
-"""Yandex Music provider: stub implementation of the subshim provider ABC.
-
-No Yandex API logic yet. Every method raises NotImplementedError so the
-provider skeleton can be registered and discovered without calling upstream.
-"""
+"""Провайдер Yandex Music: поиск, трек, стрим, обложка."""
 
 from __future__ import annotations
 
+import os
 from typing import Any, ClassVar
+
+import httpx
 
 from subshim.core.models import Album, Artist, Quality, StreamHandle, Track
 from subshim.core.provider import MusicProvider, ProviderFeature
+from .api import YandexAPI
+
+__all__ = ["YandexProvider"]
+
+DEFAULT_QUALITY = "MP3_320"
+
+# Лимит артистов для getIndexes (одна страница search_tracks).
+_ALL_ARTISTS_LIMIT = 10_000
+# Глубина поиска для резолва одного артиста по имени.
+_ARTIST_LOOKUP_LIMIT = 50
 
 
 class YandexProvider(MusicProvider):
-    """Yandex Music provider stub.
+    """Провайдер для Yandex Music.
 
-    Subclasses :class:`MusicProvider` and declares the capabilities it
-    intends to implement. All methods raise :exc:`NotImplementedError`
-    until the Yandex API client is wired in (item 112).
+    id: ClassVar[str] = "yandex"
+    name: ClassVar[str] = "Yandex Music"
     """
 
     id: ClassVar[str] = "yandex"
     name: ClassVar[str] = "Yandex Music"
-    capabilities: ClassVar[frozenset[ProviderFeature]] = frozenset(
-        {
-            ProviderFeature.SEARCH,
-            ProviderFeature.GET_TRACK,
-            ProviderFeature.GET_ALBUM,
-            ProviderFeature.GET_ARTIST,
-            ProviderFeature.STREAM,
-            ProviderFeature.COVER_ART,
-            ProviderFeature.LIBRARY_TRACKS,
-        }
-    )
+    capabilities: ClassVar[set[ProviderFeature]] = {
+        ProviderFeature.SEARCH,
+        ProviderFeature.GET_TRACK,
+        ProviderFeature.GET_ALBUM,
+        ProviderFeature.GET_ARTIST,
+        ProviderFeature.STREAM,
+        ProviderFeature.COVER_ART,
+        ProviderFeature.LIBRARY_TRACKS,
+    }
 
-    def __init__(self, config: dict[str, Any]) -> None:
-        self._config = config
+    def __init__(
+        self, config: dict[str, Any], api_client: httpx.AsyncClient | None = None
+    ) -> None:
+        """Создать провайдер.
+
+        token — config["token"] или переменная окружения SUBSHIM_YANDEX_OAUTH_TOKEN.
+        quality — config["extra"]["quality"] или SUBSHIM_YANDEX_QUALITY
+        (по умолчанию MP3_320).
+        include_unavailable — config["extra"]["include_unavailable"] или
+        SUBSHIM_YANDEX_INCLUDE_UNAVAILABLE (True/"true").
+        api_client — опциональный внешний httpx.AsyncClient для тестов.
+        """
+        token = config.get("token") or os.environ.get("SUBSHIM_YANDEX_OAUTH_TOKEN", "")
+        extra = config.get("extra", {})
+        self._quality = extra.get(
+            "quality", os.environ.get("SUBSHIM_YANDEX_QUALITY", DEFAULT_QUALITY)
+        )
+        self._include_unavailable = (
+            extra.get(
+                "include_unavailable",
+                os.environ.get("SUBSHIM_YANDEX_INCLUDE_UNAVAILABLE"),
+            )
+        ) in (True, "true", "1")
+        self._api = YandexAPI(token, client=api_client or httpx.AsyncClient(timeout=30))
+
+    async def close(self) -> None:
+        """Закрыть API-клиент."""
+        await self._api.close()
+
+    @staticmethod
+    def _artist_id(raw_artist: dict[str, Any]) -> str | None:
+        """Числовой Yandex ID артиста из сырого dict, если он валиден."""
+        artist_id = raw_artist.get("id")
+        if isinstance(artist_id, bool) or not isinstance(artist_id, int | str):
+            return None
+        artist_id_str = str(artist_id)
+        return artist_id_str if artist_id_str.isdigit() else None
+
+    def _first_artist(self, raw: dict[str, Any]) -> Artist | None:
+        """Первый артист трека как Artist с реальным Yandex ID (None если нет)."""
+        artists_raw = raw.get("artists", [])
+        if not artists_raw:
+            return None
+        first = artists_raw[0]
+        if not isinstance(first, dict):
+            return None
+        name = first.get("name")
+        artist_id = self._artist_id(first)
+        if not name or artist_id is None:
+            return None
+        return Artist(
+            id=f"{self.id}:{artist_id}",
+            provider=self.id,
+            name=name,
+            cover_url=None,
+            album_count=0,
+            track_count=0,
+        )
+
+    def _lookup_artist(self, raw: dict[str, Any], artist_id: str) -> Artist | None:
+        """Найти в ответе API артиста с заданным ID."""
+        album = raw.get("album")
+        album_artists = album.get("artists", []) if isinstance(album, dict) else []
+        for artists_raw in (raw.get("artists", []), album_artists):
+            for item in artists_raw:
+                if not isinstance(item, dict) or self._artist_id(item) != artist_id:
+                    continue
+                name = item.get("name")
+                if not name:
+                    continue
+                return Artist(
+                    id=f"{self.id}:{artist_id}",
+                    provider=self.id,
+                    name=name,
+                    cover_url=None,
+                    album_count=0,
+                    track_count=0,
+                )
+        return None
+
+    def _to_track(self, raw: dict[str, Any]) -> Track:
+        """Преобразовать сырый ответ API в Track."""
+        artists = raw.get("artists", [])
+        artist_name = ", ".join(a.get("name", "") for a in artists if a)
+        album_artist = artists[0].get("name") if artists else None
+
+        albums = raw.get("albums", [])
+        album = albums[0] if albums else {}
+        album_title = album.get("title") if isinstance(album, dict) else None
+        cover_uri = album.get("coverUri") if isinstance(album, dict) else None
+
+        cover_url = f"yandex:cover:{cover_uri}" if cover_uri else None
+
+        return Track(
+            id=f"yandex:{raw.get('id', '')}",
+            provider=self.id,
+            title=raw.get("title", ""),
+            artist=artist_name,
+            album=album_title,
+            album_artist=album_artist,
+            duration_seconds=(
+                raw.get("durationMs", 0) // 1000 if raw.get("durationMs") else None
+            ),
+            track_number=raw.get("trackPosition"),
+            year=album.get("year") if isinstance(album, dict) else None,
+            genre=album.get("genre") if isinstance(album, dict) else None,
+            cover_url=cover_url,
+            explicit=raw.get("explicit"),
+            local_path="",
+        )
 
     async def search(self, query: str, *, limit: int = 20) -> list[Track]:
-        raise NotImplementedError
+        """Поиск треков с фильтрацией unavailable (если не include_unavailable)."""
+        raw_items = await self._api.search_tracks(query, page=0, limit=limit)
+        tracks: list[Track] = []
+        for raw in raw_items:
+            if not self._include_unavailable and raw.get("unavailable"):
+                continue
+            tracks.append(self._to_track(raw))
+            if len(tracks) >= limit:
+                break
+        return tracks
+
+    async def search_all(
+        self,
+        query: str,
+        *,
+        limit: int = 20,
+        artist_count: int = 10,
+        album_count: int = 10,
+    ) -> Any:
+        """Поиск: треки, уникальные артисты и альбомы без доп. запросов API."""
+        from subshim.core.provider import SearchResult
+
+        raw_items = await self._api.search_tracks(query, page=0, limit=limit)
+
+        tracks: list[Track] = []
+        seen_artists: set[str] = set()
+        artists: list[Artist] = []
+        seen_albums: set[str] = set()
+        albums: list[Album] = []
+
+        for raw in raw_items:
+            if not self._include_unavailable and raw.get("unavailable"):
+                continue
+
+            track = self._to_track(raw)
+            tracks.append(track)
+
+            artists_raw = raw.get("artists", [])
+            if artists_raw:
+                first_artist = artists_raw[0]
+                artist_name = (
+                    first_artist.get("name") if isinstance(first_artist, dict) else None
+                )
+                if artist_name and artist_name not in seen_artists:
+                    seen_artists.add(artist_name)
+                    artists.append(
+                        Artist(
+                            id=f"yandex:{artist_name}",
+                            provider=self.id,
+                            name=artist_name,
+                            cover_url=None,
+                            album_count=0,
+                            track_count=0,
+                        )
+                    )
+
+            albums_raw = raw.get("albums", [])
+            album = albums_raw[0] if albums_raw else None
+            if isinstance(album, dict):
+                album_id = album.get("id")
+                if album_id and album_id not in seen_albums:
+                    seen_albums.add(album_id)
+                    cover_uri = album.get("coverUri")
+                    albums.append(
+                        Album(
+                            id=f"yandex:{album_id}",
+                            provider=self.id,
+                            title=album.get("title", ""),
+                            artist=artist_name if artists_raw else "",
+                            year=album.get("year"),
+                            cover_url=(
+                                f"yandex:cover:{cover_uri}" if cover_uri else None
+                            ),
+                            track_count=0,
+                            duration_seconds=0,
+                            tracks=[],
+                        )
+                    )
+
+            if len(tracks) >= limit:
+                break
+
+        return SearchResult(
+            tracks=tracks[:limit],
+            artists=artists[:artist_count],
+            albums=albums[:album_count],
+        )
+
+    async def get_all_artists(self) -> list[Artist]:
+        """Все артисты для getIndexes из трендов Yandex (без пустого поиска).
+
+        Пустой ``text`` в ``/search`` у Yandex даёт пустой результат, поэтому
+        базовая реализация через ``search_all("")`` не годится. Здесь берём
+        тренды через ``search_tracks("")``: уникальные первые артисты треков,
+        нормализация по ``casefold + strip``.
+
+        ``Artist.id`` — реальный Yandex ID артиста (``yandex:<numeric id>``) из
+        ``raw["artists"][0]["id"]``, а не имя: такой ID резолвит
+        :meth:`get_artist`, поэтому артист из getIndexes открывается. Треки без
+        числового ID артиста пропускаются — для них get_artist вернул бы None.
+
+        Глубина: одна страница ``search_tracks`` с ``limit=_ALL_ARTISTS_LIMIT``,
+        без постраничного обхода; недоступные треки отсекаются, если не
+        ``include_unavailable``.
+        """
+        raw_items = await self._api.search_tracks("", page=0, limit=_ALL_ARTISTS_LIMIT)
+
+        seen: set[str] = set()
+        artists: list[Artist] = []
+        for raw in raw_items:
+            if not self._include_unavailable and raw.get("unavailable"):
+                continue
+            artist = self._first_artist(raw)
+            if artist is None:
+                continue
+            key = artist.name.casefold().strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            artists.append(artist)
+            if len(artists) >= _ALL_ARTISTS_LIMIT:
+                break
+        return artists
 
     async def get_track(self, track_id: str) -> Track | None:
-        raise NotImplementedError
+        """Получить трек по external_id."""
+        raw = await self._api.get_track(track_id)
+        if raw is None:
+            return None
+        return self._to_track(raw)
 
     async def get_album(self, album_id: str) -> Album | None:
-        raise NotImplementedError
+        """Заглушка: загрузка альбома по ID."""
+        return None
 
     async def get_artist(self, artist_id: str) -> Artist | None:
-        raise NotImplementedError
+        """Исполнитель по Yandex ID (или по имени — легаси-формат).
+
+        Отдельного ``/artists/{id}`` в ``YandexAPI`` нет и в этом PR не
+        добавляется, поэтому резолвим через уже существующий ``search_tracks``:
+        числовой ID ищем в ``artists`` трендовой выдачи, имя — как поисковый
+        запрос с фильтром по нормализованному имени. Это делает артистов из
+        :meth:`get_all_artists` открываемыми из getIndexes.
+
+        Пустой или невалидный ID, а также отсутствие совпадений → None.
+        """
+        raw_id = artist_id.removeprefix(f"{self.id}:")
+        if not raw_id:
+            return None
+
+        if raw_id.isdigit():
+            found = await self._find_by_numeric_id(raw_id)
+            if found is not None:
+                return found
+            return None
+
+        raw_items = await self._api.search_tracks(
+            raw_id, page=0, limit=_ARTIST_LOOKUP_LIMIT
+        )
+        wanted = raw_id.casefold().strip()
+        for raw in raw_items:
+            if not self._include_unavailable and raw.get("unavailable"):
+                continue
+            artist = self._first_artist(raw)
+            if artist is not None and artist.name.casefold().strip() == wanted:
+                return artist
+        return None
+
+    async def _find_by_numeric_id(self, artist_id: str) -> Artist | None:
+        """Найти артиста по числовому ID через ту же трендовую выдачу."""
+        raw_items = await self._api.search_tracks("", page=0, limit=_ALL_ARTISTS_LIMIT)
+        for raw in raw_items:
+            if not self._include_unavailable and raw.get("unavailable"):
+                continue
+            artist = self._lookup_artist(raw, artist_id)
+            if artist is not None:
+                return artist
+        return None
+
+    def _codec_for_quality(self, quality: str | None) -> tuple[str, str]:
+        """Вернуть (codec, content_type) для запрошенного качества.
+
+        priority: MP3_320 -> mp3/audio/mpeg; MP3_128 -> mp3/audio/mpeg;
+        AAC_192 -> aac/audio/aac; неизвестный -> mp3/audio/mpeg.
+        """
+        q = (quality or self._quality or DEFAULT_QUALITY).upper()
+        if q == "MP3_320":
+            return "mp3", "audio/mpeg"
+        if q == "MP3_128":
+            return "mp3", "audio/mpeg"
+        if q == "AAC_192":
+            return "aac", "audio/aac"
+        return "mp3", "audio/mpeg"
 
     async def open_stream(
         self, track_id: str, *, quality: Quality | None = None
     ) -> StreamHandle:
-        raise NotImplementedError
+        """Открыть стрим трека.
+
+        Выбирает вариант download-info по качеству (mp3 максимальный битрейт, aac,
+        иначе mp3 максимальный). Стримит directLink через httpx.
+        """
+        download_infos = await self._api.get_download_info(track_id)
+        if not download_infos:
+            raise ValueError(f"No download info for track: {track_id}")
+
+        codec, content_type = self._codec_for_quality(
+            quality.value if quality else None
+        )
+
+        chosen = None
+        max_bitrate = -1
+        for info in download_infos:
+            info_codec = info.get("codec", "")
+            bitrate = info.get("bitrateInKbps", 0)
+            if info_codec == codec and bitrate > max_bitrate:
+                chosen = info
+                max_bitrate = bitrate
+        if chosen is None:
+            chosen = download_infos[0]
+            codec = chosen.get("codec", codec)
+            content_type = f"audio/{codec}" if codec != "aac" else "audio/aac"
+
+        direct_link = chosen.get("directLink")
+        if not direct_link:
+            raise ValueError(f"No directLink for track: {track_id}")
+
+        response = await self._api._client.get(direct_link, follow_redirects=True)
+        if response.status_code != 200:
+            raise ValueError(
+                f"Direct link fetch failed {response.status_code} for track: {track_id}"
+            )
+
+        content_length = int(response.headers.get("content-length", "0")) or None
+
+        async def _iterator() -> Any:
+            async for chunk in response.aiter_bytes():
+                yield chunk
+
+        return StreamHandle(
+            iterator=_iterator(),
+            content_type=content_type,
+            content_length=content_length,
+        )
 
     async def get_cover(self, cover_id: str) -> bytes:
-        raise NotImplementedError
+        """Получить обложку альбома.
+
+        cover_id — album coverUri (например "av/..."). Пробрасывает исключение API.
+        """
+        return await self._api.get_cover(cover_id)
