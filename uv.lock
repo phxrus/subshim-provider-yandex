@@ -884,7 +884,7 @@ wheels = [
 [[package]]
 name = "subshim"
 version = "0.1.1.dev33"
-source = { git = "https://github.com/phxrus/subshim.git#4ddc0edd250f7f82f088fe9b22bb44fb61f46ec8" }
+source = { git = "https://github.com/phxrus/subshim.git?rev=4ddc0edd250f7f82f088fe9b22bb44fb61f46ec8#4ddc0edd250f7f82f088fe9b22bb44fb61f46ec8" }
 dependencies = [
     { name = "aiofiles" },
     { name = "fastapi" },
@@ -927,7 +927,7 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "pytest-mock", marker = "extra == 'dev'", specifier = ">=3.14.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5.0" },
-    { name = "subshim", git = "https://github.com/phxrus/subshim.git" },
+    { name = "subshim", git = "https://github.com/phxrus/subshim.git?rev=4ddc0edd250f7f82f088fe9b22bb44fb61f46ec8" },
 ]
 provides-extras = ["subshim-plugin-api-1", "dev"]
 
