@@ -7,9 +7,11 @@ Feishin, substreamer, …) play music from Yandex Music. This package is a
 separate, installable distribution that registers a `MusicProvider` subclass in
 the `subshim.providers` entry-point group.
 
-The Yandex implementation is complete — it searches, resolves tracks, albums and
-artists, streams audio, and serves cover art through the Yandex Music API. It
-is **not** a scaffold and does not raise `NotImplementedError`.
+The Yandex implementation searches and resolves tracks and artists, streams audio,
+and serves cover art through the Yandex Music API. Album lookup (`GET_ALBUM`) is
+declared in `capabilities`, but `get_album` returns `None` until the 0.2.0 release;
+album expansion is planned for 0.2.0. The package is **not** a scaffold and does
+not raise `NotImplementedError`.
 
 ## Implemented features
 
@@ -19,7 +21,7 @@ Declared in `YandexProvider.capabilities`:
 |---|---|
 | `search` | Search Yandex Music tracks by query. |
 | `get_track` | Get a single track by Yandex ID. |
-| `get_album` | Get an album by Yandex ID. |
+| `get_album` | Declared, but `get_album` returns `None` until 0.2.0. |
 | `get_artist` | Get an artist by Yandex ID. |
 | `stream` | Open a direct audio stream for a track. |
 | `cover_art` | Fetch album cover art bytes. |

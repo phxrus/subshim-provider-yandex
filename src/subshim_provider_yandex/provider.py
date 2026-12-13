@@ -285,6 +285,8 @@ class YandexProvider(MusicProvider):
 
     async def get_album(self, album_id: str) -> Album | None:
         """Заглушка: загрузка альбома по ID."""
+        # Returns None until 0.2.0. GET_ALBUM stays declared because the Yandex API
+        # supports albums, but the mapping into Album is not implemented yet.
         return None
 
     async def get_artist(self, artist_id: str) -> Artist | None:
