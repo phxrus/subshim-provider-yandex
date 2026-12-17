@@ -11,7 +11,7 @@ def test_package_imports() -> None:
     """The provider package can be imported."""
     import subshim_provider_yandex  # noqa: F401
 
-    assert subshim_provider_yandex.__version__ == "0.1.2"
+    assert subshim_provider_yandex.__version__ == "0.2.0"
 
 
 def test_entry_point_declared() -> None:
