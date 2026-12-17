@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 import pytest
 
-from subshim_provider_yandex.provider import YandexProvider
+from subshim_provider_yandex.provider import ProviderFeature, YandexProvider
 
 RAW_TRACKS = [
     {
@@ -265,6 +265,12 @@ async def test_get_album_none() -> None:
         assert await provider.get_album("yandex:al1") is None
     finally:
         await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_album_capability_not_declared() -> None:
+    """Y2: GET_ALBUM must not be advertised while get_album returns None."""
+    assert ProviderFeature.GET_ALBUM not in YandexProvider.capabilities
 
 
 @pytest.mark.asyncio

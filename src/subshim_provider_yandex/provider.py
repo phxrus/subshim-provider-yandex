@@ -33,7 +33,6 @@ class YandexProvider(MusicProvider):
     capabilities: ClassVar[set[ProviderFeature]] = {
         ProviderFeature.SEARCH,
         ProviderFeature.GET_TRACK,
-        ProviderFeature.GET_ALBUM,
         ProviderFeature.GET_ARTIST,
         ProviderFeature.STREAM,
         ProviderFeature.COVER_ART,
@@ -284,9 +283,14 @@ class YandexProvider(MusicProvider):
         return self._to_track(raw)
 
     async def get_album(self, album_id: str) -> Album | None:
-        """Заглушка: загрузка альбома по ID."""
-        # Returns None until 0.2.0. GET_ALBUM stays declared because the Yandex API
-        # supports albums, but the mapping into Album is not implemented yet.
+        """Загрузка альбома по ID.
+
+        YandexAPI не раскрывает эндпоинт ``/albums/{id}``, поэтому в этом релизе
+        получить альбом по ID нельзя: метод оставлен (он абстрактный в
+        ``MusicProvider``), но ``ProviderFeature.GET_ALBUM`` не объявляется, и
+        вызов всегда возвращает ``None``. Реализуется отдельно, когда транспорт
+        добавит запрос альбома.
+        """
         return None
 
     async def get_artist(self, artist_id: str) -> Artist | None:
