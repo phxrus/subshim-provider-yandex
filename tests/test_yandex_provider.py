@@ -273,6 +273,15 @@ async def test_get_album_capability_not_declared() -> None:
     assert ProviderFeature.GET_ALBUM not in YandexProvider.capabilities
 
 
+def test_capabilities_is_frozenset_not_set() -> None:
+    """capabilities must be a plain frozenset, not set or a set subclass.
+
+    ``isinstance`` would pass for a set subclass, so the exact type is checked.
+    """
+    assert type(YandexProvider.capabilities) is frozenset
+    assert type(YandexProvider.capabilities) is not set
+
+
 @pytest.mark.asyncio
 async def test_get_artist_none_on_empty_search() -> None:
     transport = _make_transport({"result": {"tracks": {"items": []}}})

@@ -30,14 +30,16 @@ class YandexProvider(MusicProvider):
 
     id: ClassVar[str] = "yandex"
     name: ClassVar[str] = "Yandex Music"
-    capabilities: ClassVar[set[ProviderFeature]] = {
-        ProviderFeature.SEARCH,
-        ProviderFeature.GET_TRACK,
-        ProviderFeature.GET_ARTIST,
-        ProviderFeature.STREAM,
-        ProviderFeature.COVER_ART,
-        ProviderFeature.LIBRARY_TRACKS,
-    }
+    capabilities: ClassVar[frozenset[ProviderFeature]] = frozenset(
+        {
+            ProviderFeature.SEARCH,
+            ProviderFeature.GET_TRACK,
+            ProviderFeature.GET_ARTIST,
+            ProviderFeature.STREAM,
+            ProviderFeature.COVER_ART,
+            ProviderFeature.LIBRARY_TRACKS,
+        }
+    )
 
     def __init__(
         self, config: dict[str, Any], api_client: httpx.AsyncClient | None = None
