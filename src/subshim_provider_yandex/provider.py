@@ -42,6 +42,7 @@ class YandexProvider(MusicProvider):
             ProviderFeature.COVER_ART,
             ProviderFeature.LIBRARY_TRACKS,
             ProviderFeature.PLAYLISTS,
+            ProviderFeature.STARRED,
         }
     )
 
@@ -563,6 +564,36 @@ class YandexProvider(MusicProvider):
         if not isinstance(raw_tracks, list):
             raw_tracks = []
         return self._to_playlist(raw, raw_tracks)
+
+    async def get_starred(self) -> list[Track]:
+        """Вернуть понравившиеся треки пользователя (get_starred по контракту)."""
+        uid = await self._api.get_account_uid()
+        if not uid:
+            return []
+        track_ids = await self._api.get_liked_tracks(uid)
+        if not track_ids:
+            return []
+        raw_tracks = await self._api.get_tracks(track_ids)
+        tracks: list[Track] = []
+        for raw in raw_tracks:
+            if not self._include_unavailable and raw.get("unavailable"):
+                continue
+            tracks.append(self._to_track(raw))
+        return tracks
+
+    async def star(self, track_id: str) -> None:
+        """Добавить трек в понравившиеся (идемпотентно)."""
+        uid = await self._api.get_account_uid()
+        if not uid:
+            return
+        await self._api.star_tracks(uid, [track_id])
+
+    async def unstar(self, track_id: str) -> None:
+        """Удалить трек из понравившихся (идемпотентно)."""
+        uid = await self._api.get_account_uid()
+        if not uid:
+            return
+        await self._api.unstar_tracks(uid, [track_id])
 
     async def get_cover(self, cover_id: str) -> bytes:
         """Получить обложку альбома.
