@@ -267,3 +267,127 @@ async def test_request_invalid_json_keeps_cause() -> None:
         assert isinstance(exc.value.__cause__, ValueError)
     finally:
         await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_account_uid_returns_uid() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": {"uid": 12345}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.get_account_uid() == "12345"
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_account_uid_404_returns_none() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404, json={"error": {"message": "not found", "code": 404}}, request=request
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.get_account_uid() is None
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_playlists_returns_list() -> None:
+    captured: list[str] = []
+    PLAYLISTS = [
+        {"id": "pl1", "title": "My Playlist", "trackCount": 2, "public": True},
+        {"id": "pl2", "title": "Empty", "trackCount": 0},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.path)
+        return httpx.Response(
+            200, json={"result": {"playlists": PLAYLISTS}}, request=request
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        result = await api.get_playlists("12345")
+    finally:
+        await api.close()
+
+    assert result == PLAYLISTS
+    assert captured == ["/users/12345/playlists/list"]
+
+
+@pytest.mark.asyncio
+async def test_get_playlists_empty_returns_empty_list() -> None:
+    api = YandexAPI(
+        "token",
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, json={"result": {}}, request=req)
+            )
+        ),
+    )
+    try:
+        assert await api.get_playlists("12345") == []
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_returns_with_tracks() -> None:
+    PLAYLIST = {
+        "id": "pl1",
+        "title": "My Playlist",
+        "coverUri": "av/10994716/cover",
+        "trackCount": 2,
+        "tracks": [TRACK1, TRACK2],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": PLAYLIST}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        result = await api.get_playlist("pl1")
+    finally:
+        await api.close()
+
+    assert result == PLAYLIST
+    assert result["tracks"][0]["id"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_404_returns_none() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404, json={"error": {"message": "not found", "code": 404}}, request=request
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.get_playlist("missing") is None
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_cover_url() -> None:
+    api = YandexAPI("token", client=httpx.AsyncClient())
+    try:
+        assert api._cover_url("av/10994716/cover") == (
+            "https://avatars.yandex.net/get-music-cover/av/10994716/cover/1000x1000"
+        )
+    finally:
+        await api.close()
