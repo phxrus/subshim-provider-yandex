@@ -24,6 +24,7 @@ Declared in `YandexProvider.capabilities`:
 | `stream` | Open a direct audio stream for a track. |
 | `cover_art` | Fetch album cover art bytes. |
 | `library_tracks` | List all library artists/albums (getIndexes-style). |
+| `playlists` | List user playlists and fetch a single playlist with tracks. |
 
 ## Configuration
 

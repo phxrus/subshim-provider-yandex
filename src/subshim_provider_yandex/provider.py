@@ -7,7 +7,7 @@ from typing import Any, ClassVar
 
 import httpx
 
-from subshim.core.models import Album, Artist, Quality, StreamHandle, Track
+from subshim.core.models import Album, Artist, Playlist, Quality, StreamHandle, Track
 from subshim.core.provider import MusicProvider, ProviderFeature
 from .api import YandexAPI
 
@@ -39,6 +39,7 @@ class YandexProvider(MusicProvider):
             ProviderFeature.STREAM,
             ProviderFeature.COVER_ART,
             ProviderFeature.LIBRARY_TRACKS,
+            ProviderFeature.PLAYLISTS,
         }
     )
 
@@ -458,6 +459,89 @@ class YandexProvider(MusicProvider):
             content_type=content_type,
             content_length=content_length,
         )
+
+    def _to_playlist(
+        self, raw: dict[str, Any], raw_tracks: list[dict[str, Any]]
+    ) -> Playlist:
+        """Преобразовать сырой ответ /playlists/{id}/with-tracks в Playlist."""
+        cover_uri = raw.get("coverUri")
+        cover_url = f"yandex:cover:{cover_uri}" if cover_uri else None
+        entries: list[Track] = []
+        for raw_track in raw_tracks:
+            if not isinstance(raw_track, dict):
+                continue
+            if not self._include_unavailable and raw_track.get("unavailable"):
+                continue
+            track = self._to_track(raw_track)
+            entries.append(track)
+
+        return Playlist(
+            id=f"{self.id}:{raw.get('id', '')}",
+            provider=self.id,
+            name=raw.get("title", ""),
+            comment=raw.get("description"),
+            owner=str(raw.get("owner", {}).get("uid", ""))
+            if isinstance(raw.get("owner"), dict)
+            else str(raw.get("owner") or ""),
+            public=bool(raw.get("public", False)),
+            song_count=int(raw.get("trackCount") or len(entries)),
+            duration_seconds=int(raw.get("durationMs", 0)) // 1000
+            if raw.get("durationMs")
+            else sum(t.duration_seconds or 0 for t in entries),
+            created=None,
+            changed=None,
+            cover_url=cover_url,
+            entries=entries,
+        )
+
+    async def get_playlists(self) -> list[Playlist]:
+        """Плейлисты пользователя, навешанные на аккаунт."""
+        uid = await self._api.get_account_uid()
+        if uid is None:
+            return []
+        raw_list = await self._api.get_playlists(uid)
+        playlists: list[Playlist] = []
+        for raw in raw_list:
+            if not isinstance(raw, dict):
+                continue
+            playlists.append(
+                Playlist(
+                    id=f"{self.id}:{raw.get('id', '')}",
+                    provider=self.id,
+                    name=raw.get("title", ""),
+                    comment=raw.get("description"),
+                    owner=str(raw.get("owner", {}).get("uid", ""))
+                    if isinstance(raw.get("owner"), dict)
+                    else str(raw.get("owner") or ""),
+                    public=bool(raw.get("public", False)),
+                    song_count=int(raw.get("trackCount") or 0),
+                    duration_seconds=int(raw.get("durationMs", 0)) // 1000
+                    if raw.get("durationMs")
+                    else 0,
+                    created=None,
+                    changed=None,
+                    cover_url=(
+                        f"yandex:cover:{raw['coverUri']}"
+                        if isinstance(raw.get("coverUri"), str)
+                        else None
+                    ),
+                    entries=[],
+                )
+            )
+        return playlists
+
+    async def get_playlist(self, playlist_id: str) -> Playlist | None:
+        """Один плейлист с треками по Yandex ID (префикс ``yandex:`` опционален)."""
+        raw_id = playlist_id.removeprefix(f"{self.id}:")
+        if not raw_id:
+            return None
+        raw = await self._api.get_playlist(raw_id)
+        if raw is None:
+            return None
+        raw_tracks = raw.get("tracks", [])
+        if not isinstance(raw_tracks, list):
+            raw_tracks = []
+        return self._to_playlist(raw, raw_tracks)
 
     async def get_cover(self, cover_id: str) -> bytes:
         """Получить обложку альбома.
