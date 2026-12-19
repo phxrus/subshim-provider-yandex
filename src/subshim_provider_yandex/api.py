@@ -101,6 +101,23 @@ class YandexAPI:
             return result[0]  # type: ignore[no-any-return]
         return None
 
+    async def get_album(self, album_id: str) -> dict[str, Any] | None:
+        """Получить альбом с треками по ID. result — объект, None если пусто/404.
+
+        Используется ``/albums/{id}/with-tracks``: обычный ``/albums/{id}`` не
+        отдаёт треки, а ``Album.tracks`` нужны для getAlbum/getMusicDirectory.
+        """
+        try:
+            data = await self._request(f"/albums/{album_id}/with-tracks")
+        except YandexAPIError as exc:
+            if exc.code == 404:
+                return None
+            raise
+        result = data.get("result")
+        if isinstance(result, dict) and result:
+            return result  # type: ignore[no-any-return]
+        return None
+
     async def get_download_info(self, track_id: str) -> list[dict[str, Any]]:
         """Получить варианты скачивания. 404/пусто -> [] (не падать)."""
         try:

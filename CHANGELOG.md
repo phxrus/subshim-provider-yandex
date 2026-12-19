@@ -4,8 +4,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- Album lookup: `get_album` implemented through Yandex `/albums/{id}/with-tracks`, with tracks mapped from `volumes`; `ProviderFeature.GET_ALBUM` is declared again.
+
 ### Fixed
-- Yandex provider advertises `ProviderFeature.GET_ALBUM` while `get_album` always returns `None` because `YandexAPI` has no album endpoint; `GET_ALBUM` capability removed so declared capabilities match implemented methods.
+- README no longer says `GET_ALBUM` is declared while `get_album` returns `None` until 0.2.0; the capability table matches the code.
 
 ## [0.2.0] - 2026-12-29
 

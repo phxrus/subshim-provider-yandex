@@ -38,6 +38,17 @@ TRACK2 = {
     "explicit": True,
 }
 
+ALBUM = {
+    "id": "al1",
+    "title": "Album One",
+    "artists": [{"id": "a1", "name": "Artist One"}],
+    "year": 2020,
+    "genre": "Rock",
+    "coverUri": "av/10994716/63a11b2a.a.2798514-0",
+    "trackCount": 1,
+    "volumes": [[TRACK1]],
+}
+
 
 def _make_transport(
     json_response: dict[str, Any], status: int = 200
@@ -101,6 +112,46 @@ async def test_get_track_empty_returns_none() -> None:
         await api.close()
 
     assert track is None
+
+
+@pytest.mark.asyncio
+async def test_get_album_returns_dict() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.path)
+        return httpx.Response(200, json={"result": ALBUM}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    try:
+        album = await api.get_album("al1")
+    finally:
+        await api.close()
+
+    assert album == ALBUM
+    assert captured == ["/albums/al1/with-tracks"]
+
+
+@pytest.mark.asyncio
+async def test_get_album_404_returns_none() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404, json={"error": {"message": "Not found"}}, request=request
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+    try:
+        album = await api.get_album("al1")
+    finally:
+        await api.close()
+
+    assert album is None
 
 
 @pytest.mark.asyncio
