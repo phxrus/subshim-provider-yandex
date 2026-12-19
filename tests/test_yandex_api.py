@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
-from subshim_provider_yandex.api import YandexAPI, YandexAPIError
+from subshim_provider_yandex.api import LyricsLine, YandexAPI, YandexAPIError
 
 TRACK1 = {
     "id": "1",
@@ -389,5 +389,107 @@ async def test_get_playlist_cover_url() -> None:
         assert api._cover_url("av/10994716/cover") == (
             "https://avatars.yandex.net/get-music-cover/av/10994716/cover/1000x1000"
         )
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_lyrics_plain() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"result": {"text": "Hello\nWorld"}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        result = await api.get_lyrics("1")
+    finally:
+        await api.close()
+
+    assert result is not None
+    assert result.plain is True
+    assert result.lines == [LyricsLine(text="Hello\nWorld")]
+
+
+@pytest.mark.asyncio
+async def test_get_lyrics_synced() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "lines": [
+                        {"text": "First line", "startTimeMs": 0},
+                        {"text": "Second line", "startTimeMs": 5000},
+                    ]
+                }
+            },
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        result = await api.get_lyrics("1")
+    finally:
+        await api.close()
+
+    assert result is not None
+    assert result.plain is False
+    assert result.lines == [
+        LyricsLine(text="First line", start_ms=0),
+        LyricsLine(text="Second line", start_ms=5000),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_lyrics_404_returns_none() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404, json={"error": {"message": "not found", "code": 404}}, request=request
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.get_lyrics("missing") is None
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_lyrics_403_returns_none() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            json={"error": {"message": "premium only", "code": 403}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.get_lyrics("paid") is None
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_lyrics_empty_returns_none() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": {}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.get_lyrics("empty") is None
     finally:
         await api.close()

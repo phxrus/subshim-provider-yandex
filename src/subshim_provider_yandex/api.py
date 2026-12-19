@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -240,3 +241,77 @@ class YandexAPI:
                 f"Cover error {response.status_code}", response.status_code
             )
         return response.content
+
+    async def get_lyrics(self, track_id: str) -> LyricsResult | None:
+        """Получить текст песни по ID трека.
+
+        ``GET /tracks/{id}/lyrics`` — result содержит ``text`` и ``lines`` со
+        ``startTimeMs``. Пустой текст / плюс-only / 403 / 404 -> None.
+        """
+        try:
+            data = await self._request(f"/tracks/{track_id}/lyrics")
+        except YandexAPIError as exc:
+            if exc.code in (403, 404):
+                return None
+            raise
+        result = data.get("result")
+        if not isinstance(result, dict):
+            return None
+        return self._parse_lyrics(result)
+
+    @staticmethod
+    def _parse_lyrics(result: dict[str, Any]) -> LyricsResult | None:
+        """Спарсить ``result`` ответа /tracks/{id}/lyrics в LyricsResult."""
+        lines_raw = result.get("lines")
+        text = result.get("text")
+        lines: list[LyricsLine] = []
+
+        if isinstance(lines_raw, list):
+            for item in lines_raw:
+                if not isinstance(item, dict):
+                    continue
+                line_text = item.get("text")
+                if not isinstance(line_text, str) or not line_text:
+                    continue
+                start_ms = item.get("startTimeMs")
+                if not isinstance(start_ms, int):
+                    start_ms = None
+                lines.append(LyricsLine(text=line_text, start_ms=start_ms))
+
+        if not lines:
+            if isinstance(text, str) and text:
+                lines.append(LyricsLine(text=text))
+            else:
+                return None
+
+        plain = not any(line.start_ms is not None for line in lines)
+        return LyricsResult(lines=lines, plain=plain)
+
+
+@dataclass(frozen=True)
+class LyricsLine:
+    """Одна строка текста песни.
+
+    start_ms — время начала строки в миллисекундах (только для синхронизированных
+    текстов, иначе None). text — содержимое строки.
+    """
+
+    text: str
+    start_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class LyricsResult:
+    """Результат получения текста песни из Yandex API.
+
+    lines — строки текста (пусто, если текста нет). plain — True для простого
+    текста без временных меток, False если есть хотя бы одна строка со start_ms.
+    """
+
+    lines: list[LyricsLine]
+    plain: bool
+
+    @property
+    def is_empty(self) -> bool:
+        """True, если нет ни одной строки текста."""
+        return not self.lines
