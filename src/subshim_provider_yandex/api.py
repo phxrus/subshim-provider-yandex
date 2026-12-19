@@ -131,6 +131,46 @@ class YandexAPI:
             return result
         return []
 
+    async def get_account_uid(self) -> str | None:
+        """UID владельца аккаунта (нужен для запроса плейлистов). None если не найден."""
+        try:
+            data = await self._request("/account")
+        except YandexAPIError as exc:
+            if exc.code == 404:
+                return None
+            raise
+        result = data.get("result")
+        if isinstance(result, dict):
+            uid = result.get("uid")
+            if uid is not None:
+                return str(uid)
+            account = result.get("account")
+            if isinstance(account, dict) and account.get("uid") is not None:
+                return str(account["uid"])
+        return None
+
+    async def get_playlists(self, uid: str) -> list[dict[str, Any]]:
+        """Список плейлистов пользователя. result.playlists — список, [] если пусто."""
+        data = await self._request(f"/users/{uid}/playlists/list")
+        result = data.get("result")
+        playlists = result.get("playlists") if isinstance(result, dict) else None
+        if isinstance(playlists, list):
+            return playlists
+        return []
+
+    async def get_playlist(self, playlist_id: str) -> dict[str, Any] | None:
+        """Один плейлист с треками. result — объект, None если пусто/404."""
+        try:
+            data = await self._request(f"/playlists/{playlist_id}/with-tracks")
+        except YandexAPIError as exc:
+            if exc.code == 404:
+                return None
+            raise
+        result = data.get("result")
+        if isinstance(result, dict) and result:
+            return result  # type: ignore[no-any-return]
+        return None
+
     async def get_cover(self, cover_uri: str, *, size: str = "1000x1000") -> bytes:
         """Получить обложку альбома байтами."""
         url = self._cover_url(cover_uri, size=size)

@@ -519,6 +519,95 @@ def _make_flac_transport(
     return httpx.MockTransport(handler)
 
 
+PLAYLIST_TRACKS = [
+    {
+        "id": "1",
+        "title": "Track One",
+        "artists": [{"id": "a1", "name": "Artist One"}],
+        "albums": [
+            {
+                "id": "al1",
+                "title": "Album One",
+                "year": 2020,
+                "genre": "Rock",
+                "coverUri": "av/10994716/63a11b2a.a.2798514-0",
+            }
+        ],
+        "durationMs": 240000,
+        "trackPosition": 1,
+        "explicit": False,
+    },
+    {
+        "id": "2",
+        "title": "Track Two",
+        "artists": [{"id": "a2", "name": "Artist Two"}],
+        "albums": [],
+        "durationMs": 180000,
+        "trackPosition": 2,
+        "explicit": True,
+        "unavailable": True,
+    },
+    {
+        "id": "3",
+        "title": "Track Three",
+        "artists": [{"id": "a1", "name": "Artist One"}],
+        "albums": [
+            {
+                "id": "al1",
+                "title": "Album One",
+                "year": 2020,
+                "genre": "Rock",
+                "coverUri": "av/10994716/63a11b2a.a.2798514-0",
+            }
+        ],
+        "durationMs": 200000,
+        "trackPosition": 3,
+        "explicit": False,
+    },
+]
+
+
+PLAYLIST_RAW = {
+    "id": "pl1",
+    "title": "My Playlist",
+    "description": "My description",
+    "coverUri": "av/10994716/cover",
+    "trackCount": 2,
+    "owner": {"uid": 12345},
+    "public": True,
+    "tracks": PLAYLIST_TRACKS[:2],
+}
+
+
+LIST_RAW = [
+    {
+        "id": "pl1",
+        "title": "My Playlist",
+        "description": "My description",
+        "coverUri": "av/10994716/cover",
+        "trackCount": 2,
+        "owner": {"uid": 12345},
+        "public": True,
+    },
+    {"id": "pl2", "title": "Empty", "trackCount": 0},
+]
+
+
+def _make_multi_transport(responses: dict[str, dict[str, Any]]) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = responses.get(path)
+        if body is None:
+            return httpx.Response(
+                404,
+                json={"error": {"message": "not found", "code": 404}},
+                request=request,
+            )
+        return httpx.Response(200, json=body, request=request)
+
+    return httpx.MockTransport(handler)
+
+
 @pytest.mark.asyncio
 async def test_open_stream_lossless_flac_decrypts() -> None:
     """LOSSLESS выбирает вариант с codec == flac, расшифровывает AES-CTR,
@@ -642,3 +731,122 @@ async def test_decrypt_flac_roundtrip() -> None:
         },
     )
     assert decrypted == plaintext
+
+
+def _make_provider(
+    transport: httpx.MockTransport, include_unavailable: bool = False
+) -> YandexProvider:
+    client = httpx.AsyncClient(transport=transport)
+    provider = YandexProvider(
+        {"token": "t", "extra": {"include_unavailable": include_unavailable}},
+        api_client=client,
+    )
+    provider._api = __import__(
+        "subshim_provider_yandex.api", fromlist=["YandexAPI"]
+    ).YandexAPI("t", client=client)
+    return provider
+
+
+@pytest.mark.asyncio
+async def test_get_playlists_returns_mapped() -> None:
+    transport = _make_multi_transport(
+        {
+            "/account": {"result": {"uid": 12345}},
+            "/users/12345/playlists/list": {"result": {"playlists": LIST_RAW}},
+        }
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        playlists = await provider.get_playlists()
+    finally:
+        await provider.close()
+
+    assert len(playlists) == 2
+    assert playlists[0].id == "yandex:pl1"
+    assert playlists[0].provider == "yandex"
+    assert playlists[0].name == "My Playlist"
+    assert playlists[0].comment == "My description"
+    assert playlists[0].owner == "12345"
+    assert playlists[0].public is True
+    assert playlists[0].song_count == 2
+    assert playlists[0].cover_url == "yandex:cover:av/10994716/cover"
+    assert playlists[0].entries == []
+    assert playlists[1].id == "yandex:pl2"
+    assert playlists[1].name == "Empty"
+    assert playlists[1].song_count == 0
+    assert playlists[1].cover_url is None
+
+
+@pytest.mark.asyncio
+async def test_get_playlists_no_uid_returns_empty() -> None:
+    transport = _make_multi_transport({"/account": {"result": {}}})
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        assert await provider.get_playlists() == []
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_returns_mapped() -> None:
+    transport = _make_multi_transport(
+        {"/playlists/pl1/with-tracks": {"result": PLAYLIST_RAW}}
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        playlist = await provider.get_playlist("pl1")
+    finally:
+        await provider.close()
+
+    assert playlist is not None
+    assert playlist.id == "yandex:pl1"
+    assert playlist.name == "My Playlist"
+    assert playlist.comment == "My description"
+    assert playlist.owner == "12345"
+    assert playlist.public is True
+    assert playlist.song_count == 2
+    assert playlist.cover_url == "yandex:cover:av/10994716/cover"
+    assert len(playlist.entries) == 1
+    assert playlist.entries[0].id == "yandex:1"
+    assert playlist.entries[0].title == "Track One"
+    assert playlist.entries[0].cover_url == (
+        "yandex:cover:av/10994716/63a11b2a.a.2798514-0"
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_include_unavailable_returns_all_tracks() -> None:
+    transport = _make_multi_transport(
+        {"/playlists/pl1/with-tracks": {"result": PLAYLIST_RAW}}
+    )
+    provider = _make_provider(transport, include_unavailable=True)
+    try:
+        playlist = await provider.get_playlist("pl1")
+    finally:
+        await provider.close()
+
+    assert playlist is not None
+    assert len(playlist.entries) == 2
+    assert playlist.entries[1].id == "yandex:2"
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_404_returns_none() -> None:
+    transport = _make_multi_transport({})
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        assert await provider.get_playlist("missing") is None
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_legacy_prefix_stripped() -> None:
+    transport = _make_multi_transport(
+        {"/playlists/pl1/with-tracks": {"result": PLAYLIST_RAW}}
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        assert await provider.get_playlist("yandex:pl1") is not None
+    finally:
+        await provider.close()
