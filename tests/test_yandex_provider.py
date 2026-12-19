@@ -258,19 +258,81 @@ async def test_get_cover() -> None:
     assert data == b"cover-bytes"
 
 
+ALBUM = {
+    "id": "al1",
+    "title": "Album One",
+    "artists": [{"id": "100", "name": "Artist One"}],
+    "year": 2020,
+    "genre": "Rock",
+    "coverUri": "av/10994716/63a11b2a.a.2798514-0",
+    "trackCount": 1,
+    "volumes": [
+        [
+            {
+                "id": "1",
+                "title": "Track One",
+                "artists": [{"id": "100", "name": "Artist One"}],
+                "albums": [],
+                "durationMs": 240000,
+                "trackPosition": 1,
+                "explicit": False,
+            }
+        ]
+    ],
+}
+
+
 @pytest.mark.asyncio
-async def test_get_album_none() -> None:
-    provider = YandexProvider({"token": "t"})
+async def test_get_album_maps_album_and_tracks() -> None:
+    transport = _make_transport({"result": ALBUM})
+    client = httpx.AsyncClient(transport=transport)
+    provider = YandexProvider({"token": "t"}, api_client=client)
+    provider._api = __import__(
+        "subshim_provider_yandex.api", fromlist=["YandexAPI"]
+    ).YandexAPI("t", client=client)
+
+    try:
+        album = await provider.get_album("yandex:al1")
+    finally:
+        await provider.close()
+
+    assert album is not None
+    assert album.id == "yandex:al1"
+    assert album.title == "Album One"
+    assert album.artist == "Artist One"
+    assert album.artist_id == "yandex:100"
+    assert album.year == 2020
+    assert album.genre == "Rock"
+    assert album.cover_url == "yandex:cover:av/10994716/63a11b2a.a.2798514-0"
+    assert album.track_count == 1
+    assert album.duration_seconds == 240
+    assert len(album.tracks) == 1
+    track = album.tracks[0]
+    assert track.id == "yandex:1"
+    assert track.title == "Track One"
+    assert track.album == "Album One"
+    assert track.cover_url == "yandex:cover:av/10994716/63a11b2a.a.2798514-0"
+
+
+@pytest.mark.asyncio
+async def test_get_album_returns_none_on_404() -> None:
+    transport = _make_transport({"error": {"message": "Not found"}}, status=404)
+    client = httpx.AsyncClient(transport=transport)
+    provider = YandexProvider({"token": "t"}, api_client=client)
+    provider._api = __import__(
+        "subshim_provider_yandex.api", fromlist=["YandexAPI"]
+    ).YandexAPI("t", client=client)
+
     try:
         assert await provider.get_album("yandex:al1") is None
+        assert await provider.get_album("yandex:") is None
     finally:
         await provider.close()
 
 
 @pytest.mark.asyncio
-async def test_get_album_capability_not_declared() -> None:
-    """Y2: GET_ALBUM must not be advertised while get_album returns None."""
-    assert ProviderFeature.GET_ALBUM not in YandexProvider.capabilities
+async def test_get_album_capability_declared() -> None:
+    assert ProviderFeature.GET_ALBUM in YandexProvider.capabilities
 
 
 def test_capabilities_is_frozenset_not_set() -> None:

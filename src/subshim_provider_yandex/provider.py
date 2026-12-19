@@ -34,6 +34,7 @@ class YandexProvider(MusicProvider):
         {
             ProviderFeature.SEARCH,
             ProviderFeature.GET_TRACK,
+            ProviderFeature.GET_ALBUM,
             ProviderFeature.GET_ARTIST,
             ProviderFeature.STREAM,
             ProviderFeature.COVER_ART,
@@ -284,16 +285,69 @@ class YandexProvider(MusicProvider):
             return None
         return self._to_track(raw)
 
-    async def get_album(self, album_id: str) -> Album | None:
-        """Загрузка альбома по ID.
+    def _to_album(self, raw: dict[str, Any]) -> Album:
+        """Преобразовать сырой ответ /albums/{id}/with-tracks в Album."""
+        artists = raw.get("artists", [])
+        artist_name = ", ".join(
+            a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")
+        )
+        first = artists[0] if artists and isinstance(artists[0], dict) else None
+        artist_id = self._artist_id(first) if first is not None else None
+        cover_uri = raw.get("coverUri")
+        cover_url = f"yandex:cover:{cover_uri}" if cover_uri else None
+        album_title = raw.get("title", "")
 
-        YandexAPI не раскрывает эндпоинт ``/albums/{id}``, поэтому в этом релизе
-        получить альбом по ID нельзя: метод оставлен (он абстрактный в
-        ``MusicProvider``), но ``ProviderFeature.GET_ALBUM`` не объявляется, и
-        вызов всегда возвращает ``None``. Реализуется отдельно, когда транспорт
-        добавит запрос альбома.
-        """
-        return None
+        tracks: list[Track] = []
+        volumes = raw.get("volumes", [])
+        if isinstance(volumes, list):
+            for disc in volumes:
+                if not isinstance(disc, list):
+                    continue
+                for raw_track in disc:
+                    if not isinstance(raw_track, dict):
+                        continue
+                    if not self._include_unavailable and raw_track.get("unavailable"):
+                        continue
+                    track = self._to_track(raw_track)
+                    update: dict[str, Any] = {}
+                    if track.album is None:
+                        update["album"] = album_title or None
+                    if track.cover_url is None:
+                        update["cover_url"] = cover_url
+                    tracks.append(track.model_copy(update=update) if update else track)
+
+        duration_ms = raw.get("durationMs")
+        if isinstance(duration_ms, int):
+            duration_seconds = duration_ms // 1000
+        else:
+            duration_seconds = sum(t.duration_seconds or 0 for t in tracks)
+        track_count = raw.get("trackCount")
+        if not isinstance(track_count, int):
+            track_count = len(tracks)
+
+        return Album(
+            id=f"{self.id}:{raw.get('id', '')}",
+            provider=self.id,
+            title=album_title,
+            artist=artist_name or None,
+            artist_id=f"{self.id}:{artist_id}" if artist_id else None,
+            year=raw.get("year"),
+            genre=raw.get("genre"),
+            cover_url=cover_url,
+            track_count=track_count,
+            duration_seconds=duration_seconds,
+            tracks=tracks,
+        )
+
+    async def get_album(self, album_id: str) -> Album | None:
+        """Получить альбом с треками по Yandex ID (префикс ``yandex:`` опционален)."""
+        raw_id = album_id.removeprefix(f"{self.id}:")
+        if not raw_id:
+            return None
+        raw = await self._api.get_album(raw_id)
+        if raw is None:
+            return None
+        return self._to_album(raw)
 
     async def get_artist(self, artist_id: str) -> Artist | None:
         """Исполнитель по Yandex ID (или по имени — легаси-формат).
