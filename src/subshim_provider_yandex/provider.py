@@ -395,7 +395,7 @@ class YandexProvider(MusicProvider):
                 return artist
         return None
 
-    def _codec_for_quality(self, quality: str | None) -> tuple[str, str]:
+    def _codec_for_quality(self, quality: Quality | None) -> tuple[str, str]:
         """Вернуть (codec, content_type) для запрошенного качества.
 
         LOSSLESS -> flac/audio/flac; все остальные (включая None) -> mp3/audio/mpeg.
