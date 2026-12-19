@@ -5,7 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
-- Album lookup: `get_album` implemented through Yandex `/albums/{id}/with-tracks`, with tracks mapped from `volumes`; `ProviderFeature.GET_ALBUM` is declared again.
+- Lossless FLAC streaming: `Quality.LOSSLESS` selects a `flac` download-info variant (`content_type: audio/flac`) and AES-CTR decrypts the stream when `encryption.key`/`encryption.iv` are present; when no FLAC variant exists the provider falls back to the best MP3 stream instead of raising.
+- `cryptography>=42.0.0` added as a dependency for AES-CTR FLAC decryption.
 
 ### Fixed
 - README no longer says `GET_ALBUM` is declared while `get_album` returns `None` until 0.2.0; the capability table matches the code.

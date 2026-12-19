@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import base64
 from typing import Any
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from subshim_provider_yandex.provider import ProviderFeature, YandexProvider
+from subshim.core.models import Quality
+from subshim_provider_yandex.provider import (
+    ProviderFeature,
+    YandexProvider,
+)
 
 RAW_TRACKS = [
     {
@@ -500,3 +506,139 @@ async def test_get_artist_by_legacy_name_format() -> None:
     assert artist is not None
     assert artist.id == "yandex:100"
     assert artist.name == "Artist One"
+
+
+def _make_flac_transport(
+    download_infos: list[dict[str, Any]], dl_bytes: bytes = b"encrypted-flac"
+) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/download-info" in str(request.url):
+            return httpx.Response(200, json={"result": download_infos}, request=request)
+        return httpx.Response(200, content=dl_bytes, request=request)
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_open_stream_lossless_flac_decrypts() -> None:
+    """LOSSLESS выбирает вариант с codec == flac, расшифровывает AES-CTR,
+    возвращает content_type audio/flac."""
+    key = base64.b64encode(b"\x00" * 16).decode("ascii")
+    plaintext = b"FLACfLaC"
+    nonce = bytes(16)
+    cipher = Cipher(algorithms.AES(b"\x00" * 16), modes.CTR(nonce))
+    encryptor = cipher.encryptor()
+    ciphertext = encryptor.update(plaintext) + encryptor.finalize()
+    transport = _make_flac_transport(
+        [
+            {
+                "codec": "flac",
+                "bitrateInKbps": 1411,
+                "directLink": "https://cdn.example/f.flac",
+                "encryption": {
+                    "key": key,
+                    "iv": base64.b64encode(nonce).decode("ascii"),
+                },
+            }
+        ],
+        dl_bytes=ciphertext,
+    )
+    client = httpx.AsyncClient(transport=transport)
+    provider = YandexProvider({"token": "t"}, api_client=client)
+    provider._api = __import__(
+        "subshim_provider_yandex.api", fromlist=["YandexAPI"]
+    ).YandexAPI("t", client=client)
+
+    try:
+        handle = await provider.open_stream("yandex:1", quality=Quality.LOSSLESS)
+    finally:
+        await provider.close()
+
+    chunks = []
+    async for chunk in handle:
+        chunks.append(chunk)
+    assert b"".join(chunks) == plaintext
+    assert handle.content_type == "audio/flac"
+    assert handle.content_length == len(plaintext)
+
+
+@pytest.mark.asyncio
+async def test_open_stream_lossless_no_flac_falls_back_to_mp3() -> None:
+    """Нет варианта flac — fallback на лучший mp3, audio/mpeg, без шифрования."""
+    transport = _make_flac_transport(
+        [
+            {
+                "codec": "mp3",
+                "bitrateInKbps": 320,
+                "directLink": "https://cdn.example/f.mp3",
+            },
+            {
+                "codec": "mp3",
+                "bitrateInKbps": 128,
+                "directLink": "https://cdn.example/f128.mp3",
+            },
+        ]
+    )
+    client = httpx.AsyncClient(transport=transport)
+    provider = YandexProvider({"token": "t"}, api_client=client)
+    provider._api = __import__(
+        "subshim_provider_yandex.api", fromlist=["YandexAPI"]
+    ).YandexAPI("t", client=client)
+
+    try:
+        handle = await provider.open_stream("yandex:1", quality=Quality.LOSSLESS)
+    finally:
+        await provider.close()
+
+    chunks = []
+    async for chunk in handle:
+        chunks.append(chunk)
+    assert b"".join(chunks) == b"encrypted-flac"
+    assert handle.content_type == "audio/mpeg"
+
+
+@pytest.mark.asyncio
+async def test_codec_for_quality_all_values() -> None:
+    """Каждое значение Quality отображается в корректный (codec, content_type)."""
+    provider = YandexProvider({"token": "t"})
+    cases = [
+        (Quality.LOSSLESS, ("flac", "audio/flac")),
+        (Quality.HIGH, ("mp3", "audio/mpeg")),
+        (Quality.MEDIUM, ("mp3", "audio/mpeg")),
+        (Quality.LOW, ("mp3", "audio/mpeg")),
+        (Quality.UNKNOWN, ("mp3", "audio/mpeg")),
+        (None, ("mp3", "audio/mpeg")),
+    ]
+    for quality, expected in cases:
+        assert provider._codec_for_quality(quality) == expected
+
+
+@pytest.mark.asyncio
+async def test_decrypt_flac_no_key_returns_data_as_is() -> None:
+    """Без ключа в encryption данные возвращаются без изменений."""
+    provider = YandexProvider({"token": "t"})
+    data = b"raw-flac-bytes"
+    assert provider._decrypt_flac(data, {}) == data
+    assert provider._decrypt_flac(data, {"key": ""}) == data
+
+
+@pytest.mark.asyncio
+async def test_decrypt_flac_roundtrip() -> None:
+    """Созданный шифротекст расшифровывается обратно в исходный текст."""
+    import base64
+
+    key = b"\x01" * 16
+    nonce = bytes(16)
+    plaintext = b"FLAC-ROUNDTRIP-DATA"
+    cipher = Cipher(algorithms.AES(key), modes.CTR(nonce))
+    encryptor = cipher.encryptor()
+    ciphertext = encryptor.update(plaintext) + encryptor.finalize()
+    provider = YandexProvider({"token": "t"})
+    decrypted = provider._decrypt_flac(
+        ciphertext,
+        {
+            "key": base64.b64encode(key).decode("ascii"),
+            "iv": base64.b64encode(nonce).decode("ascii"),
+        },
+    )
+    assert decrypted == plaintext

@@ -32,7 +32,7 @@ The provider reads config from the subshim provider config dict:
 | Key | Meaning |
 |---|---|
 | `token` | Yandex Music OAuth token. Falls back to `SUBSHIM_YANDEX_OAUTH_TOKEN`. |
-| `extra.quality` | Audio quality (default `MP3_320`). Falls back to `SUBSHIM_YANDEX_QUALITY`. |
+| `extra.quality` | Audio quality: `MP3_320`, `MP3_192`, `MP3_128`, `MP3_64`, or `LOSSLESS` (default `MP3_320`). Falls back to `SUBSHIM_YANDEX_QUALITY`. Lossless is requested via `StreamHandle.content_type == "audio/flac"`; when no FLAC variant exists, the provider falls back to the best MP3 stream instead of raising. |
 | `extra.include_unavailable` | Include unavailable tracks (`true`/`false`). Falls back to `SUBSHIM_YANDEX_INCLUDE_UNAVAILABLE`. |
 
 Example config:
