@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import base64
 from typing import Any, ClassVar
 
 import httpx
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from subshim.core.models import Album, Artist, Quality, StreamHandle, Track
 from subshim.core.provider import MusicProvider, ProviderFeature
@@ -393,36 +395,45 @@ class YandexProvider(MusicProvider):
                 return artist
         return None
 
-    def _codec_for_quality(self, quality: str | None) -> tuple[str, str]:
+    def _codec_for_quality(self, quality: Quality | None) -> tuple[str, str]:
         """Вернуть (codec, content_type) для запрошенного качества.
 
-        priority: MP3_320 -> mp3/audio/mpeg; MP3_128 -> mp3/audio/mpeg;
-        AAC_192 -> aac/audio/aac; неизвестный -> mp3/audio/mpeg.
+        LOSSLESS -> flac/audio/flac; все остальные (включая None) -> mp3/audio/mpeg.
         """
-        q = (quality or self._quality or DEFAULT_QUALITY).upper()
-        if q == "MP3_320":
-            return "mp3", "audio/mpeg"
-        if q == "MP3_128":
-            return "mp3", "audio/mpeg"
-        if q == "AAC_192":
-            return "aac", "audio/aac"
+        if quality is Quality.LOSSLESS:
+            return "flac", "audio/flac"
         return "mp3", "audio/mpeg"
+
+    def _decrypt_flac(self, data: bytes, encryption: dict[str, Any]) -> bytes:
+        """AES-CTR расшифровать FLAC-поток.
+
+        encryption содержит "key" (base64) и опционально "iv" (base64, 16 байт).
+        Блок шифрования — 16 байт. Без ключа данные возвращаются как есть.
+        """
+        key_b64 = encryption.get("key", "")
+        if not key_b64:
+            return data
+        key = base64.b64decode(key_b64)
+        iv_b64 = encryption.get("iv")
+        nonce = base64.b64decode(iv_b64) if iv_b64 else bytes(16)
+        cipher = Cipher(algorithms.AES(key), modes.CTR(nonce))
+        decryptor = cipher.decryptor()
+        return decryptor.update(data) + decryptor.finalize()
 
     async def open_stream(
         self, track_id: str, *, quality: Quality | None = None
     ) -> StreamHandle:
         """Открыть стрим трека.
 
-        Выбирает вариант download-info по качеству (mp3 максимальный битрейт, aac,
-        иначе mp3 максимальный). Стримит directLink через httpx.
+        Выбирает вариант download-info по качеству (flac для LOSSLESS, иначе mp3).
+        FLAC-поток расшифровывается AES-CTR. При отсутствии запрошенного кодека —
+        fallback на лучший доступный стрим, никогда не падает.
         """
         download_infos = await self._api.get_download_info(track_id)
         if not download_infos:
             raise ValueError(f"No download info for track: {track_id}")
 
-        codec, content_type = self._codec_for_quality(
-            quality.value if quality else None
-        )
+        codec, content_type = self._codec_for_quality(quality)
 
         chosen = None
         max_bitrate = -1
@@ -435,7 +446,11 @@ class YandexProvider(MusicProvider):
         if chosen is None:
             chosen = download_infos[0]
             codec = chosen.get("codec", codec)
-            content_type = f"audio/{codec}" if codec != "aac" else "audio/aac"
+            content_type = {
+                "flac": "audio/flac",
+                "mp3": "audio/mpeg",
+                "aac": "audio/aac",
+            }.get(codec, "audio/mpeg")
 
         direct_link = chosen.get("directLink")
         if not direct_link:
@@ -447,11 +462,17 @@ class YandexProvider(MusicProvider):
                 f"Direct link fetch failed {response.status_code} for track: {track_id}"
             )
 
-        content_length = int(response.headers.get("content-length", "0")) or None
+        data = response.content
+
+        if codec == "flac":
+            encryption = chosen.get("encryption") or {}
+            data = self._decrypt_flac(data, encryption)
+            content_type = "audio/flac"
+
+        content_length = len(data) or None
 
         async def _iterator() -> Any:
-            async for chunk in response.aiter_bytes():
-                yield chunk
+            yield data
 
         return StreamHandle(
             iterator=_iterator(),
