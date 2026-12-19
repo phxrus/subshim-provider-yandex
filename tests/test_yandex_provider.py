@@ -850,3 +850,129 @@ async def test_get_playlist_legacy_prefix_stripped() -> None:
         assert await provider.get_playlist("yandex:pl1") is not None
     finally:
         await provider.close()
+
+
+def _make_fav_transport(
+    uid: str | None = "12345",
+    liked: list[str] | None = None,
+    tracks: list[dict[str, Any]] | None = None,
+    account_status: int = 200,
+) -> httpx.MockTransport:
+    if liked is None:
+        liked = ["1", "3"]
+    if tracks is None:
+        tracks = RAW_TRACKS
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/account":
+            if account_status == 404:
+                return httpx.Response(
+                    404,
+                    json={"error": {"message": "not found", "code": 404}},
+                    request=request,
+                )
+            return httpx.Response(200, json={"result": {"uid": uid}}, request=request)
+        if path == f"/users/{uid}/likes/tracks":
+            if request.method in ("POST", "DELETE"):
+                return httpx.Response(204, json={}, request=request)
+            return httpx.Response(200, json={"result": liked}, request=request)
+        if path == "/tracks":
+            params = dict(request.url.params)
+            wanted = (
+                set(params.get("track-ids", "").split(","))
+                if params.get("track-ids")
+                else set()
+            )
+            return httpx.Response(
+                200,
+                json={"result": [t for t in tracks if str(t.get("id")) in wanted]},
+                request=request,
+            )
+        return httpx.Response(
+            404,
+            json={"error": {"message": "not found", "code": 404}},
+            request=request,
+        )
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_get_starred_round_trip_star_unstar() -> None:
+    """list → star → unstar: likes read, add and remove via the same endpoint."""
+    transport = _make_fav_transport()
+    client = httpx.AsyncClient(transport=transport)
+    provider = YandexProvider(
+        {"token": "t", "extra": {"include_unavailable": False}}, api_client=client
+    )
+    provider._api = __import__(
+        "subshim_provider_yandex.api", fromlist=["YandexAPI"]
+    ).YandexAPI("t", client=client)
+    try:
+        starred = await provider.get_starred()
+        assert [t.id for t in starred] == ["yandex:1", "yandex:3"]
+        assert starred[0].title == "Track One"
+
+        await provider.star("yandex:1")
+        await provider.unstar("yandex:3")
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_starred_no_uid_returns_empty() -> None:
+    transport = _make_fav_transport(uid=None, account_status=404)
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        assert await provider.get_starred() == []
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_starred_empty_returns_empty() -> None:
+    transport = _make_fav_transport(liked=[])
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        assert await provider.get_starred() == []
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_star_and_unstar_idempotent() -> None:
+    """Повторный star/unstar того же трека не падает."""
+    transport = _make_fav_transport()
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        await provider.star("yandex:1")
+        await provider.star("yandex:1")
+        await provider.unstar("yandex:1")
+        await provider.unstar("yandex:1")
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_starred_filters_unavailable() -> None:
+    """include_unavailable=False отбрасывает треки с unavailable=True."""
+    transport = _make_fav_transport(liked=["1", "2", "3"])
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        starred = await provider.get_starred()
+        assert [t.id for t in starred] == ["yandex:1", "yandex:3"]
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_starred_include_unavailable_returns_all() -> None:
+    """include_unavailable=True возвращает и недоступные треки."""
+    transport = _make_fav_transport(liked=["1", "2", "3"])
+    provider = _make_provider(transport, include_unavailable=True)
+    try:
+        starred = await provider.get_starred()
+        assert [t.id for t in starred] == ["yandex:1", "yandex:2", "yandex:3"]
+    finally:
+        await provider.close()

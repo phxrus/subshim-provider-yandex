@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `cryptography>=42.0.0` added as a dependency for AES-CTR FLAC decryption.
 - Album lookup: `get_album` implemented through Yandex `/albums/{id}/with-tracks`, with tracks mapped from `volumes`; `ProviderFeature.GET_ALBUM` is declared again.
 - Playlists: `get_playlists` and `get_playlist` implemented via `/users/{uid}/playlists/list` and `/playlists/{id}/with-tracks`; `ProviderFeature.PLAYLISTS` declared.
+- Favourites (issue #9): `get_starred`/`star`/`unstar` implemented via `/users/{uid}/likes/tracks` (read/add/remove) with track mapping through batch `/tracks`; `ProviderFeature.STARRED` declared.
 
 ### Fixed
 - README no longer says `GET_ALBUM` is declared while `get_album` returns `None` until 0.2.0; the capability table matches the code.

@@ -25,6 +25,7 @@ Declared in `YandexProvider.capabilities`:
 | `cover_art` | Fetch album cover art bytes. |
 | `library_tracks` | List all library artists/albums (getIndexes-style). |
 | `playlists` | List user playlists and fetch a single playlist with tracks. |
+| `starred` | List user's liked tracks and add/remove a single track (star/unstar). |
 
 ## Configuration
 
