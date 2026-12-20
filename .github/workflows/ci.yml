@@ -40,6 +40,9 @@ jobs:
       - name: Pytest
         run: uv run pytest -q -o addopts=''
 
+      - name: Conformance
+        run: uv run pytest --conformance -v -o addopts=''
+
       - name: Install build and twine
         run: uv pip install build twine
 

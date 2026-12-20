@@ -1072,6 +1072,12 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/e9/7e/83df1f745f8fc00ae24a8388e4c76ede490f79befed657bc5b42a5664736/subshim-0.4.0-py3-none-any.whl", hash = "sha256:05922c6eaff2e97ccca9942c31af0be47054e93cc1084160dd113a58415ba0fc", size = 145174, upload-time = "2026-12-20T03:47:03.035Z" },
 ]
 
+[package.optional-dependencies]
+testkit = [
+    { name = "httpx" },
+    { name = "pytest" },
+]
+
 [[package]]
 name = "subshim-provider-yandex"
 version = "0.2.0"
@@ -1090,6 +1096,9 @@ dev = [
     { name = "pytest-mock" },
     { name = "ruff" },
 ]
+testkit = [
+    { name = "subshim", extra = ["testkit"] },
+]
 
 [package.metadata]
 requires-dist = [
@@ -1101,8 +1110,9 @@ requires-dist = [
     { name = "pytest-mock", marker = "extra == 'dev'", specifier = ">=3.14.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5.0" },
     { name = "subshim", specifier = ">=0.4.0" },
+    { name = "subshim", extras = ["testkit"], marker = "extra == 'testkit'", specifier = ">=0.4.0" },
 ]
-provides-extras = ["subshim-plugin-api-1", "dev"]
+provides-extras = ["subshim-plugin-api-1", "dev", "testkit"]
 
 [[package]]
 name = "typer"
