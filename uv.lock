@@ -1050,7 +1050,7 @@ wheels = [
 
 [[package]]
 name = "subshim"
-version = "0.2.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -1067,9 +1067,9 @@ dependencies = [
     { name = "typer" },
     { name = "uvicorn", extra = ["standard"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/45/8f/b0ebd8d0fc5245ca8433d3eda20b2e8f7293513a8240d6d0f9ff3ec719e9/subshim-0.2.0.tar.gz", hash = "sha256:caedcda1c650922094b107f51192e63766002aee65745e21ee82a151dfccbbc3", size = 367038, upload-time = "2026-12-12T18:42:27.732Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5e/b8/d624cabab5aada1211e4c02a73aab2f2087228342c54828c44774006bbdf/subshim-0.4.0.tar.gz", hash = "sha256:a4300f6961f71c08ae5ccbe1d1720f723396145af854b6c260531cb8e45290f2", size = 519701, upload-time = "2026-12-20T03:47:04.52Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/53/50/617a7d463d296fd0ac50e87f06636d5f8bbeba1a4af332e44780b2757fe2/subshim-0.2.0-py3-none-any.whl", hash = "sha256:ecbe58312b3a76f2f78bb9e67c05cc802fda23841a96a4c39a6479e97f064ffc", size = 102975, upload-time = "2026-12-12T18:42:26.437Z" },
+    { url = "https://files.pythonhosted.org/packages/e9/7e/83df1f745f8fc00ae24a8388e4c76ede490f79befed657bc5b42a5664736/subshim-0.4.0-py3-none-any.whl", hash = "sha256:05922c6eaff2e97ccca9942c31af0be47054e93cc1084160dd113a58415ba0fc", size = 145174, upload-time = "2026-12-20T03:47:03.035Z" },
 ]
 
 [[package]]
@@ -1100,7 +1100,7 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "pytest-mock", marker = "extra == 'dev'", specifier = ">=3.14.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5.0" },
-    { name = "subshim", specifier = ">=0.2.0" },
+    { name = "subshim", specifier = ">=0.4.0" },
 ]
 provides-extras = ["subshim-plugin-api-1", "dev"]
 
