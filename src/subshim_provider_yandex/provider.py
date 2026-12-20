@@ -9,7 +9,16 @@ from typing import Any, ClassVar
 import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from subshim.core.models import Album, Artist, Playlist, Quality, StreamHandle, Track
+from subshim.core.models import (
+    Album,
+    Artist,
+    Lyrics,
+    LyricsLine,
+    Playlist,
+    Quality,
+    StreamHandle,
+    Track,
+)
 from subshim.core.provider import MusicProvider, ProviderFeature
 from .api import YandexAPI
 
@@ -43,6 +52,7 @@ class YandexProvider(MusicProvider):
             ProviderFeature.LIBRARY_TRACKS,
             ProviderFeature.PLAYLISTS,
             ProviderFeature.STARRED,
+            ProviderFeature.LYRICS,
         }
     )
 
@@ -601,3 +611,20 @@ class YandexProvider(MusicProvider):
         cover_id — album coverUri (например "av/..."). Пробрасывает исключение API.
         """
         return await self._api.get_cover(cover_id)
+
+    async def get_lyrics(self, track_id: str) -> Lyrics | None:
+        """Получить текст песни по ID трека.
+
+        404 / плюс-only / пустой текст -> None (API уже сводит эти случаи
+        к None). Простой текст -> Lyrics(synced=False) со одной строкой
+        без start; синхронизированный текст сохраняет start_offset.
+        """
+        result = await self._api.get_lyrics(track_id)
+        if result is None or result.is_empty:
+            return None
+        return Lyrics(
+            synced=not result.plain,
+            lines=[
+                LyricsLine(text=line.text, start=line.start_ms) for line in result.lines
+            ],
+        )
