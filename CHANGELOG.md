@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
 ### Added
 - Lossless FLAC streaming: `Quality.LOSSLESS` selects a `flac` download-info variant (`content_type: audio/flac`) and AES-CTR decrypts the stream when `encryption.key`/`encryption.iv` are present; when no FLAC variant exists the provider falls back to the best MP3 stream instead of raising.
 - `cryptography>=42.0.0` added as a dependency for AES-CTR FLAC decryption.
@@ -11,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Playlists: `get_playlists` and `get_playlist` implemented via `/users/{uid}/playlists/list` and `/playlists/{id}/with-tracks`; `ProviderFeature.PLAYLISTS` declared.
 - Favourites (issue #9): `get_starred`/`star`/`unstar` implemented via `/users/{uid}/likes/tracks` (read/add/remove) with track mapping through batch `/tracks`; `ProviderFeature.STARRED` declared.
 - Lyrics (issue #22): `get_lyrics` implemented via `/tracks/{id}/lyrics`; `ProviderFeature.LYRICS` declared. Plain lyrics return `Lyrics(synced=False)`, synced lyrics keep line start offsets, and plus-only tracks, 404 and empty lyrics return `None`.
+- manifest.json static metadata (`id`, `name`, `version`, `requirements`, `stage: beta`) next to provider.py, validated by the testkit `check_manifest` (issue #20).
+- CI runs the `subshim.testkit` conformance suite (`pytest --conformance`) against YandexProvider; the package declares a `testkit` extra (`subshim[testkit]>=0.4.0`) and transportless conformance tests skip with the documented reason (issue #17).
 
 ### Fixed
 - README no longer says `GET_ALBUM` is declared while `get_album` returns `None` until 0.2.0; the capability table matches the code.
