@@ -9,7 +9,9 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from subshim.core.models import Quality
+from subshim.core.models import Lyrics, LyricsLine, Quality
+from subshim.core.provider import MusicProvider
+from subshim_provider_yandex.api import YandexAPI
 from subshim_provider_yandex.provider import (
     ProviderFeature,
     YandexProvider,
@@ -976,3 +978,91 @@ async def test_get_starred_include_unavailable_returns_all() -> None:
         assert [t.id for t in starred] == ["yandex:1", "yandex:2", "yandex:3"]
     finally:
         await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_lyrics_plain() -> None:
+    """Простой текст без меток времени -> Lyrics(synced=False) со строкой без start."""
+    transport = _make_transport({"result": {"text": "Hello world"}})
+    client = httpx.AsyncClient(transport=transport)
+    provider = YandexProvider({"token": "t"}, api_client=client)
+    provider._api = YandexAPI("t", client=client)
+    try:
+        lyrics = await provider.get_lyrics("1")
+    finally:
+        await provider.close()
+    assert lyrics == Lyrics(synced=False, lines=[LyricsLine(text="Hello world")])
+
+
+@pytest.mark.asyncio
+async def test_get_lyrics_synced() -> None:
+    """Синхронизированный текст -> строки со start в мс."""
+    transport = _make_transport(
+        {
+            "result": {
+                "lines": [
+                    {"text": "Hello", "startTimeMs": 1000},
+                    {"text": "World", "startTimeMs": 2500},
+                ]
+            }
+        }
+    )
+    client = httpx.AsyncClient(transport=transport)
+    provider = YandexProvider({"token": "t"}, api_client=client)
+    provider._api = YandexAPI("t", client=client)
+    try:
+        lyrics = await provider.get_lyrics("1")
+    finally:
+        await provider.close()
+    assert lyrics == Lyrics(
+        synced=True,
+        lines=[
+            LyricsLine(text="Hello", start=1000),
+            LyricsLine(text="World", start=2500),
+        ],
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_lyrics_not_found() -> None:
+    """404 -> None."""
+    transport = _make_transport({}, status=404)
+    client = httpx.AsyncClient(transport=transport)
+    provider = YandexProvider({"token": "t"}, api_client=client)
+    provider._api = YandexAPI("t", client=client)
+    try:
+        assert await provider.get_lyrics("1") is None
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_lyrics_plus_only() -> None:
+    """Плюс-only (result без текста и строк) -> None."""
+    transport = _make_transport({"result": {}})
+    client = httpx.AsyncClient(transport=transport)
+    provider = YandexProvider({"token": "t"}, api_client=client)
+    provider._api = YandexAPI("t", client=client)
+    try:
+        assert await provider.get_lyrics("1") is None
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_lyrics_empty_text() -> None:
+    """Пустой текст -> None."""
+    transport = _make_transport({"result": {"text": ""}})
+    client = httpx.AsyncClient(transport=transport)
+    provider = YandexProvider({"token": "t"}, api_client=client)
+    provider._api = YandexAPI("t", client=client)
+    try:
+        assert await provider.get_lyrics("1") is None
+    finally:
+        await provider.close()
+
+
+def test_provider_declares_lyrics() -> None:
+    """LYRICS объявлен вместе с реальным get_lyrics на самом классе."""
+    assert ProviderFeature.LYRICS in YandexProvider.capabilities
+    assert YandexProvider.get_lyrics is not MusicProvider.get_lyrics
