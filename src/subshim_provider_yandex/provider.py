@@ -492,37 +492,158 @@ class YandexProvider(MusicProvider):
             content_length=content_length,
         )
 
-    def _to_playlist(
-        self, raw: dict[str, Any], raw_tracks: list[dict[str, Any]]
-    ) -> Playlist:
-        """Преобразовать сырой ответ /playlists/{id}/with-tracks в Playlist."""
+    @staticmethod
+    def _playlist_cover_url(raw: dict[str, Any]) -> str | None:
+        """Обложка плейлиста: legacy ``coverUri`` или Yandex ``cover.uri``."""
         cover_uri = raw.get("coverUri")
-        cover_url = f"yandex:cover:{cover_uri}" if cover_uri else None
+        if not isinstance(cover_uri, str) or not cover_uri:
+            cover = raw.get("cover")
+            cover_uri = cover.get("uri") if isinstance(cover, dict) else None
+        if isinstance(cover_uri, str) and cover_uri:
+            return f"yandex:cover:{cover_uri}"
+        return None
+
+    @staticmethod
+    def _playlist_owner_uid(raw: dict[str, Any], fallback: str = "") -> str:
+        """UID владельца плейлиста (``owner.uid`` или верхнеуровневый ``uid``)."""
+        owner = raw.get("owner")
+        owner_uid = owner.get("uid") if isinstance(owner, dict) else None
+        if owner_uid is None:
+            owner_uid = raw.get("uid")
+        if owner_uid is not None:
+            return str(owner_uid)
+        return fallback
+
+    @staticmethod
+    def _playlist_external_id(
+        raw: dict[str, Any], fallback_uid: str = "", fallback_id: str = ""
+    ) -> str:
+        """Внешний ID плейлиста: Yandex ``owner_uid:kind`` либо legacy ``id``."""
+        raw_id = raw.get("id")
+        if isinstance(raw_id, int | str) and str(raw_id):
+            return str(raw_id)
+        kind = raw.get("kind")
+        owner_uid = YandexProvider._playlist_owner_uid(raw, fallback_uid)
+        if owner_uid and kind is not None:
+            return f"{owner_uid}:{kind}"
+        if kind is not None:
+            return str(kind)
+        if isinstance(raw.get("playlistUuid"), str) and raw["playlistUuid"]:
+            return str(raw["playlistUuid"])
+        return fallback_id
+
+    @staticmethod
+    def _playlist_is_public(raw: dict[str, Any]) -> bool:
+        """Публичность: legacy ``public`` bool или Yandex ``visibility``."""
+        public = raw.get("public")
+        if isinstance(public, bool):
+            return public
+        visibility = raw.get("visibility")
+        return visibility == "public"
+
+    @staticmethod
+    def _playlist_timestamps(raw: dict[str, Any]) -> tuple[str | None, str | None]:
+        """Даты создания/изменения (ISO 8601), если Yandex их вернул."""
+        created = raw.get("created")
+        modified = raw.get("modified")
+        return (
+            created if isinstance(created, str) else None,
+            modified if isinstance(modified, str) else None,
+        )
+
+    async def _resolve_playlist_tracks(
+        self, raw_tracks: list[Any]
+    ) -> list[dict[str, Any]]:
+        """Развернуть ``tracks`` плейлиста в полные Track-dict.
+
+        Yandex ``/users/{uid}/playlists/{kind}`` отдаёт элементы как
+        TrackShort (``id``/``albumId``, иногда с вложенным ``track``), поэтому
+        полные треки дозапрашиваются батчем ``/tracks``. Legacy/mock элементы,
+        уже содержащие полный трек, используются как есть.
+        """
+        resolved: list[dict[str, Any] | None] = []
+        short_positions: list[tuple[int, str]] = []
+        for item in raw_tracks:
+            if not isinstance(item, dict):
+                continue
+            if not self._include_unavailable and item.get("unavailable"):
+                continue
+            nested = item.get("track")
+            if isinstance(nested, dict) and ("title" in nested or "artists" in nested):
+                if not self._include_unavailable and nested.get("unavailable"):
+                    continue
+                resolved.append(nested)
+                continue
+            if "title" in item or "artists" in item:
+                resolved.append(item)
+                continue
+            track_id = item.get("id")
+            if track_id is None:
+                continue
+            album_id = item.get("albumId") or item.get("album_id")
+            request_id = f"{track_id}:{album_id}" if album_id else str(track_id)
+            short_positions.append((len(resolved), request_id))
+            resolved.append(None)
+
+        if short_positions:
+            requested: list[str] = []
+            for _, request_id in short_positions:
+                if request_id not in requested:
+                    requested.append(request_id)
+            fetched = await self._api.get_tracks(requested)
+            by_id: dict[str, dict[str, Any]] = {}
+            for track in fetched:
+                if not isinstance(track, dict) or track.get("id") is None:
+                    continue
+                track_id = str(track["id"])
+                by_id.setdefault(track_id, track)
+                albums = track.get("albums")
+                if isinstance(albums, list) and albums:
+                    first_album = albums[0]
+                    if (
+                        isinstance(first_album, dict)
+                        and first_album.get("id") is not None
+                    ):
+                        by_id.setdefault(f"{track_id}:{first_album['id']}", track)
+            for position, request_id in short_positions:
+                base_id = request_id.split(":", 1)[0]
+                resolved[position] = by_id.get(request_id) or by_id.get(base_id)
+
+        return [track for track in resolved if isinstance(track, dict)]
+
+    def _to_playlist(
+        self,
+        raw: dict[str, Any],
+        raw_tracks: list[dict[str, Any]],
+        *,
+        fallback_uid: str = "",
+        fallback_id: str = "",
+    ) -> Playlist:
+        """Преобразовать сырой ответ Yandex playlist endpoint в Playlist."""
         entries: list[Track] = []
         for raw_track in raw_tracks:
             if not isinstance(raw_track, dict):
                 continue
             if not self._include_unavailable and raw_track.get("unavailable"):
                 continue
-            track = self._to_track(raw_track)
-            entries.append(track)
+            entries.append(self._to_track(raw_track))
 
+        created, changed = self._playlist_timestamps(raw)
+        external_id = self._playlist_external_id(raw, fallback_uid, fallback_id)
         return Playlist(
-            id=f"{self.id}:{raw.get('id', '')}",
+            id=f"{self.id}:{external_id}",
             provider=self.id,
             name=raw.get("title", ""),
             comment=raw.get("description"),
-            owner=str(raw.get("owner", {}).get("uid", ""))
-            if isinstance(raw.get("owner"), dict)
-            else str(raw.get("owner") or ""),
-            public=bool(raw.get("public", False)),
+            owner=self._playlist_owner_uid(raw, fallback_uid),
+            public=self._playlist_is_public(raw),
             song_count=int(raw.get("trackCount") or len(entries)),
             duration_seconds=int(raw.get("durationMs", 0)) // 1000
             if raw.get("durationMs")
             else sum(t.duration_seconds or 0 for t in entries),
-            created=None,
-            changed=None,
-            cover_url=cover_url,
+            created=created,
+            changed=changed,
+            cover_url=self._playlist_cover_url(raw),
             entries=entries,
         )
 
@@ -536,27 +657,23 @@ class YandexProvider(MusicProvider):
         for raw in raw_list:
             if not isinstance(raw, dict):
                 continue
+            created, changed = self._playlist_timestamps(raw)
+            external_id = self._playlist_external_id(raw, uid)
             playlists.append(
                 Playlist(
-                    id=f"{self.id}:{raw.get('id', '')}",
+                    id=f"{self.id}:{external_id}",
                     provider=self.id,
                     name=raw.get("title", ""),
                     comment=raw.get("description"),
-                    owner=str(raw.get("owner", {}).get("uid", ""))
-                    if isinstance(raw.get("owner"), dict)
-                    else str(raw.get("owner") or ""),
-                    public=bool(raw.get("public", False)),
+                    owner=self._playlist_owner_uid(raw, uid),
+                    public=self._playlist_is_public(raw),
                     song_count=int(raw.get("trackCount") or 0),
                     duration_seconds=int(raw.get("durationMs", 0)) // 1000
                     if raw.get("durationMs")
                     else 0,
-                    created=None,
-                    changed=None,
-                    cover_url=(
-                        f"yandex:cover:{raw['coverUri']}"
-                        if isinstance(raw.get("coverUri"), str)
-                        else None
-                    ),
+                    created=created,
+                    changed=changed,
+                    cover_url=self._playlist_cover_url(raw),
                     entries=[],
                 )
             )
@@ -573,7 +690,14 @@ class YandexProvider(MusicProvider):
         raw_tracks = raw.get("tracks", [])
         if not isinstance(raw_tracks, list):
             raw_tracks = []
-        return self._to_playlist(raw, raw_tracks)
+        resolved_tracks = await self._resolve_playlist_tracks(raw_tracks)
+        fallback_uid = raw_id.split(":", 1)[0] if ":" in raw_id else ""
+        return self._to_playlist(
+            raw,
+            resolved_tracks,
+            fallback_uid=fallback_uid,
+            fallback_id=raw_id,
+        )
 
     async def get_starred(self) -> list[Track]:
         """Вернуть понравившиеся треки пользователя (get_starred по контракту)."""

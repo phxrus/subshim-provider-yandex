@@ -153,21 +153,28 @@ class YandexAPI:
         return []
 
     async def get_account_uid(self) -> str | None:
-        """UID владельца аккаунта (нужен для запроса плейлистов). None если не найден."""
-        try:
-            data = await self._request("/account")
-        except YandexAPIError as exc:
-            if exc.code == 404:
-                return None
-            raise
-        result = data.get("result")
-        if isinstance(result, dict):
-            uid = result.get("uid")
-            if uid is not None:
-                return str(uid)
-            account = result.get("account")
-            if isinstance(account, dict) and account.get("uid") is not None:
-                return str(account["uid"])
+        """UID владельца аккаунта (нужен для запроса плейлистов).
+
+        Yandex отдаёт ``result.account.uid`` на ``/account/status`` (в старых
+        ответах/моках встречается ``result.uid``). Если ``/account/status``
+        отвечает 404, пробуем legacy ``/account``. None если uid не найден.
+        """
+        for path in ("/account/status", "/account"):
+            try:
+                data = await self._request(path)
+            except YandexAPIError as exc:
+                if exc.code == 404:
+                    continue
+                raise
+            result = data.get("result")
+            if isinstance(result, dict):
+                uid = result.get("uid")
+                if uid is not None:
+                    return str(uid)
+                account = result.get("account")
+                if isinstance(account, dict) and account.get("uid") is not None:
+                    return str(account["uid"])
+            return None
         return None
 
     async def get_liked_tracks(self, uid: str) -> list[str]:
@@ -211,18 +218,25 @@ class YandexAPI:
         )
 
     async def get_playlists(self, uid: str) -> list[dict[str, Any]]:
-        """Список плейлистов пользователя. result.playlists — список, [] если пусто."""
+        """Список плейлистов пользователя.
+
+        API отдаёт ``result`` списком плейлистов; для совместимости
+        поддерживаем и ``result.playlists``. [] если список пуст/отсутствует.
+        """
         data = await self._request(f"/users/{uid}/playlists/list")
         result = data.get("result")
-        playlists = result.get("playlists") if isinstance(result, dict) else None
-        if isinstance(playlists, list):
-            return playlists
+        if isinstance(result, list):
+            return [p for p in result if isinstance(p, dict)]
+        if isinstance(result, dict):
+            playlists = result.get("playlists")
+            if isinstance(playlists, list):
+                return [p for p in playlists if isinstance(p, dict)]
         return []
 
-    async def get_playlist(self, playlist_id: str) -> dict[str, Any] | None:
-        """Один плейлист с треками. result — объект, None если пусто/404."""
+    async def _request_playlist(self, path: str) -> dict[str, Any] | None:
+        """GET одного плейлиста; 404/пустой result -> None."""
         try:
-            data = await self._request(f"/playlists/{playlist_id}/with-tracks")
+            data = await self._request(path)
         except YandexAPIError as exc:
             if exc.code == 404:
                 return None
@@ -231,6 +245,29 @@ class YandexAPI:
         if isinstance(result, dict) and result:
             return result  # type: ignore[no-any-return]
         return None
+
+    async def get_playlist(self, playlist_id: str) -> dict[str, Any] | None:
+        """Один плейлист с треками.
+
+        Основной endpoint — ``/users/{owner_uid}/playlists/{kind}``.
+        ``playlist_id`` может быть ``"{owner_uid}:{kind}"`` (Yandex Playlist.id
+        — owner uid + kind), либо просто ``kind``; во втором случае owner uid
+        берётся из аккаунта. Если real endpoint отвечает 404 для kind-only ID,
+        пробуем legacy ``/playlists/{id}/with-tracks``. 404/пусто -> None.
+        """
+        if ":" in playlist_id:
+            owner, kind = playlist_id.split(":", 1)
+            if owner and kind:
+                return await self._request_playlist(f"/users/{owner}/playlists/{kind}")
+        else:
+            uid = await self.get_account_uid()
+            if uid is not None:
+                playlist = await self._request_playlist(
+                    f"/users/{uid}/playlists/{playlist_id}"
+                )
+                if playlist is not None:
+                    return playlist
+        return await self._request_playlist(f"/playlists/{playlist_id}/with-tracks")
 
     async def get_cover(self, cover_uri: str, *, size: str = "1000x1000") -> bytes:
         """Получить обложку альбома байтами."""
