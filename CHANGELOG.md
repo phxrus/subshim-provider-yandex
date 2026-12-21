@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-21
+
 ### Fixed
 - `manifest.json` is now included as package data so it ships in the wheel and `check_manifest` can locate it next to the provider module (issue #56).
 
