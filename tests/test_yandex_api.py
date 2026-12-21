@@ -300,6 +300,54 @@ async def test_get_account_uid_404_returns_none() -> None:
 
 
 @pytest.mark.asyncio
+async def test_get_account_uid_uses_account_status() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={"result": {"account": {"uid": 12345}}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.get_account_uid() == "12345"
+    finally:
+        await api.close()
+
+    assert captured == ["/account/status"]
+
+
+@pytest.mark.asyncio
+async def test_get_account_uid_falls_back_to_legacy_account() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.path)
+        if request.url.path == "/account/status":
+            return httpx.Response(
+                404,
+                json={"error": {"message": "not found", "code": 404}},
+                request=request,
+            )
+        return httpx.Response(200, json={"result": {"uid": 12345}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.get_account_uid() == "12345"
+    finally:
+        await api.close()
+
+    assert captured == ["/account/status", "/account"]
+
+
+@pytest.mark.asyncio
 async def test_get_playlists_returns_list() -> None:
     captured: list[str] = []
     PLAYLISTS = [
@@ -323,6 +371,27 @@ async def test_get_playlists_returns_list() -> None:
 
     assert result == PLAYLISTS
     assert captured == ["/users/12345/playlists/list"]
+
+
+@pytest.mark.asyncio
+async def test_get_playlists_result_is_list() -> None:
+    PLAYLISTS = [
+        {"kind": 7, "title": "My Playlist", "owner": {"uid": 12345}},
+        {"kind": 8, "title": "Empty", "trackCount": 0},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": PLAYLISTS}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        result = await api.get_playlists("12345")
+    finally:
+        await api.close()
+
+    assert result == PLAYLISTS
 
 
 @pytest.mark.asyncio
@@ -364,6 +433,54 @@ async def test_get_playlist_returns_with_tracks() -> None:
 
     assert result == PLAYLIST
     assert result["tracks"][0]["id"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_uses_users_playlist_endpoint() -> None:
+    PLAYLIST = {"kind": 7, "title": "My Playlist", "tracks": []}
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.path)
+        return httpx.Response(200, json={"result": PLAYLIST}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        result = await api.get_playlist("12345:7")
+    finally:
+        await api.close()
+
+    assert result == PLAYLIST
+    assert captured == ["/users/12345/playlists/7"]
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_kind_only_resolves_account_uid() -> None:
+    PLAYLIST = {"kind": 7, "title": "My Playlist", "tracks": []}
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.path)
+        if request.url.path == "/account/status":
+            return httpx.Response(
+                200,
+                json={"result": {"account": {"uid": 12345}}},
+                request=request,
+            )
+        return httpx.Response(200, json={"result": PLAYLIST}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        result = await api.get_playlist("7")
+    finally:
+        await api.close()
+
+    assert result == PLAYLIST
+    assert captured == ["/account/status", "/users/12345/playlists/7"]
 
 
 @pytest.mark.asyncio

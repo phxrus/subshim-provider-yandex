@@ -4,6 +4,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- Playlist endpoints and field mapping now match the Yandex Music API: account UID via `/account/status`, playlist IDs as `owner_uid:kind`, single playlist via `/users/{uid}/playlists/{kind}` with TrackShort resolution through `/tracks`, and cover/visibility/created/modified fields (`cover.uri`, `visibility`, `created`, `modified`). Legacy response shapes remain supported.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

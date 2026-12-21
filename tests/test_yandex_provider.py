@@ -854,6 +854,194 @@ async def test_get_playlist_legacy_prefix_stripped() -> None:
         await provider.close()
 
 
+ACTUAL_PLAYLIST_TRACKS = [
+    {
+        "id": "1",
+        "albumId": "al1",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+    },
+    {
+        "id": "2",
+        "albumId": "al2",
+        "timestamp": "2026-01-02T00:00:00+00:00",
+    },
+]
+
+ACTUAL_PLAYLIST_RAW = {
+    "owner": {"uid": 12345, "name": "Me"},
+    "kind": 7,
+    "title": "Actual Playlist",
+    "description": "Actual description",
+    "cover": {
+        "type": "mosaic",
+        "uri": "avatars.yandex.net/get-music-content/123/%%",
+    },
+    "trackCount": 2,
+    "durationMs": 420000,
+    "visibility": "public",
+    "created": "2026-01-01T00:00:00+00:00",
+    "modified": "2026-01-02T00:00:00+00:00",
+    "tracks": ACTUAL_PLAYLIST_TRACKS,
+}
+
+ACTUAL_LIST_RAW = [
+    {
+        "owner": {"uid": 12345, "name": "Me"},
+        "kind": 7,
+        "title": "Actual Playlist",
+        "description": "Actual description",
+        "cover": {
+            "type": "mosaic",
+            "uri": "avatars.yandex.net/get-music-content/123/%%",
+        },
+        "trackCount": 2,
+        "durationMs": 420000,
+        "visibility": "public",
+        "created": "2026-01-01T00:00:00+00:00",
+        "modified": "2026-01-02T00:00:00+00:00",
+    },
+    {
+        "owner": {"uid": 12345, "name": "Me"},
+        "kind": 8,
+        "title": "Empty",
+        "trackCount": 0,
+        "visibility": "private",
+    },
+]
+
+
+def _make_actual_playlist_transport() -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/account/status":
+            return httpx.Response(
+                200,
+                json={"result": {"account": {"uid": 12345}}},
+                request=request,
+            )
+        if path == "/users/12345/playlists/list":
+            return httpx.Response(
+                200, json={"result": ACTUAL_LIST_RAW}, request=request
+            )
+        if path == "/users/12345/playlists/7":
+            return httpx.Response(
+                200, json={"result": ACTUAL_PLAYLIST_RAW}, request=request
+            )
+        if path == "/tracks":
+            params = dict(request.url.params)
+            wanted = {
+                part.split(":", 1)[0]
+                for part in params.get("track-ids", "").split(",")
+                if part
+            }
+            return httpx.Response(
+                200,
+                json={"result": [t for t in RAW_TRACKS if str(t.get("id")) in wanted]},
+                request=request,
+            )
+        return httpx.Response(
+            404,
+            json={"error": {"message": "not found", "code": 404}},
+            request=request,
+        )
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_get_playlists_actual_api_shape() -> None:
+    transport = _make_actual_playlist_transport()
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        playlists = await provider.get_playlists()
+    finally:
+        await provider.close()
+
+    assert [p.id for p in playlists] == ["yandex:12345:7", "yandex:12345:8"]
+    assert playlists[0].name == "Actual Playlist"
+    assert playlists[0].comment == "Actual description"
+    assert playlists[0].owner == "12345"
+    assert playlists[0].public is True
+    assert playlists[0].song_count == 2
+    assert playlists[0].duration_seconds == 420
+    assert playlists[0].created == "2026-01-01T00:00:00+00:00"
+    assert playlists[0].changed == "2026-01-02T00:00:00+00:00"
+    assert playlists[0].cover_url == (
+        "yandex:cover:avatars.yandex.net/get-music-content/123/%%"
+    )
+    assert playlists[0].entries == []
+    assert playlists[1].id == "yandex:12345:8"
+    assert playlists[1].public is False
+    assert playlists[1].cover_url is None
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_actual_api_shape_resolves_short_tracks() -> None:
+    transport = _make_actual_playlist_transport()
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        playlist = await provider.get_playlist("12345:7")
+    finally:
+        await provider.close()
+
+    assert playlist is not None
+    assert playlist.id == "yandex:12345:7"
+    assert playlist.owner == "12345"
+    assert playlist.public is True
+    assert playlist.cover_url == (
+        "yandex:cover:avatars.yandex.net/get-music-content/123/%%"
+    )
+    assert playlist.created == "2026-01-01T00:00:00+00:00"
+    assert playlist.changed == "2026-01-02T00:00:00+00:00"
+    assert [e.id for e in playlist.entries] == ["yandex:1"]
+    assert playlist.entries[0].title == "Track One"
+    assert playlist.entries[0].artist == "Artist One"
+    assert playlist.entries[0].cover_url == (
+        "yandex:cover:av/10994716/63a11b2a.a.2798514-0"
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_actual_include_unavailable_returns_all() -> None:
+    transport = _make_actual_playlist_transport()
+    provider = _make_provider(transport, include_unavailable=True)
+    try:
+        playlist = await provider.get_playlist("12345:7")
+    finally:
+        await provider.close()
+
+    assert playlist is not None
+    assert [e.id for e in playlist.entries] == ["yandex:1", "yandex:2"]
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_kind_only_uses_account_uid() -> None:
+    transport = _make_actual_playlist_transport()
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        playlist = await provider.get_playlist("7")
+    finally:
+        await provider.close()
+
+    assert playlist is not None
+    assert playlist.id == "yandex:12345:7"
+    assert [e.id for e in playlist.entries] == ["yandex:1"]
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_actual_404_returns_none() -> None:
+    transport = _make_actual_playlist_transport()
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        assert await provider.get_playlist("12345:99") is None
+    finally:
+        await provider.close()
+
+
+def test_provider_declares_playlists() -> None:
+    assert ProviderFeature.PLAYLISTS in YandexProvider.capabilities
+
+
 def _make_fav_transport(
     uid: str | None = "12345",
     liked: list[str] | None = None,
