@@ -37,8 +37,33 @@ The provider reads config from the subshim provider config dict:
 | Key | Meaning |
 |---|---|
 | `token` | Yandex Music OAuth token. Falls back to `SUBSHIM_YANDEX_OAUTH_TOKEN`. |
-| `extra.quality` | Audio quality: `MP3_320`, `MP3_192`, `MP3_128`, `MP3_64`, or `LOSSLESS` (default `MP3_320`). Falls back to `SUBSHIM_YANDEX_QUALITY`. Lossless is requested via `StreamHandle.content_type == "audio/flac"`; when no FLAC variant exists, the provider falls back to the best MP3 stream instead of raising. |
+| `extra.quality` | Default audio quality when `open_stream` receives no `quality` request: a core named quality (`AAC_64`, `AAC_192`, `AAC_256`, `MP3_128`, `MP3_192`, `MP3_256`, `MP3_320`, `FLAC`, `LOSSLESS`) or the legacy `MP3_64` (default `MP3_320`). Falls back to `SUBSHIM_YANDEX_QUALITY`; unknown names fail at construction. |
 | `extra.include_unavailable` | Include unavailable tracks (`true`/`false`). Falls back to `SUBSHIM_YANDEX_INCLUDE_UNAVAILABLE`. |
+
+## Quality mapping
+
+`open_stream(track_id, quality=...)` maps subshim's `Quality` enum to Yandex
+`/tracks/{id}/download-info` variants:
+
+| `Quality` | Target / codec | Selection | `content_type` |
+|---|---|---|---|
+| `LOW` | ~96 kbps, AAC preferred over MP3 | Best lossy variant at or below 96 kbps; else closest available | `audio/aac` or `audio/mpeg` |
+| `MEDIUM` | ~192 kbps, AAC preferred over MP3 | Best lossy variant at or below 192 kbps; else closest available | `audio/aac` or `audio/mpeg` |
+| `HIGH` | 320 kbps, MP3 preferred over AAC | Best lossy variant at or below 320 kbps; else closest available | `audio/mpeg` or `audio/aac` |
+| `LOSSLESS` | FLAC | `flac` variant (then `flac-mp4`); if absent, best available MP3 | `audio/flac` (fallback `audio/mpeg`) |
+| `UNKNOWN` / `None` | configured `extra.quality` | Same rules as the configured name (default `MP3_320` -> `HIGH` target) | per selected codec |
+
+`Quality.LOSSLESS` is a request, not a mandate (ADR-0020): when the account
+has no Plus or the track has no FLAC variant, the provider falls back to the
+best available MP3 instead of raising and signals the real delivery through
+`StreamHandle.content_type`. Equal-bitrate ties prefer AAC for `LOW`/`MEDIUM`
+and MP3 for `HIGH`.
+
+Encrypted FLAC variants are decrypted with AES-CTR: the hex-encoded `key` from
+download-info (reference `encraw` shape) with a zero 16-byte counter, or a
+base64 `encryption.key`/`encryption.iv` pair when present. Decryption runs
+chunk-by-chunk on the streamed download; an invalid key or IV raises
+`ValueError`.
 
 Example config:
 

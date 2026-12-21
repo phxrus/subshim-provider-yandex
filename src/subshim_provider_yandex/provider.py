@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-import os
 import base64
+import binascii
+import os
+import re
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import httpx
@@ -20,6 +24,7 @@ from subshim.core.models import (
     Track,
 )
 from subshim.core.provider import MusicProvider, ProviderFeature
+from subshim.core.quality import quality_rank
 from .api import YandexAPI
 
 __all__ = ["YandexProvider"]
@@ -30,6 +35,243 @@ DEFAULT_QUALITY = "MP3_320"
 _ALL_ARTISTS_LIMIT = 10_000
 # Глубина поиска для резолва одного артиста по имени.
 _ARTIST_LOOKUP_LIMIT = 50
+
+# Preferred codec order for equal-bitrate ties. The bitrate target wins; the
+# codec order only breaks a tie (AAC over MP3 for LOW/MEDIUM, MP3 for HIGH).
+_AAC_FIRST_CODECS: tuple[str, ...] = (
+    "aac-mp4",
+    "aac",
+    "he-aac-mp4",
+    "he-aac",
+    "mp3",
+    "mpeg",
+)
+_MP3_FIRST_CODECS: tuple[str, ...] = (
+    "mp3",
+    "mpeg",
+    "aac-mp4",
+    "aac",
+    "he-aac-mp4",
+    "he-aac",
+)
+_LOSSLESS_CODECS: tuple[str, ...] = ("flac", "flac-mp4")
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+@dataclass(frozen=True)
+class _QualityPreference:
+    """Resolved quality request for one stream (lossy target or lossless)."""
+
+    lossless: bool
+    target_bitrate_kbps: int | None
+    codec_priority: tuple[str, ...]
+
+
+_QUALITY_PREFERENCES: dict[Quality, _QualityPreference] = {
+    Quality.LOW: _QualityPreference(False, 96, _AAC_FIRST_CODECS),
+    Quality.MEDIUM: _QualityPreference(False, 192, _AAC_FIRST_CODECS),
+    Quality.HIGH: _QualityPreference(False, 320, _MP3_FIRST_CODECS),
+    Quality.LOSSLESS: _QualityPreference(True, None, _LOSSLESS_CODECS),
+}
+
+
+def _normalize_codec(codec: Any) -> str:
+    """Lower-case Yandex codec name, or empty string when missing."""
+    return codec.strip().lower() if isinstance(codec, str) else ""
+
+
+def _is_lossless_codec(codec: str) -> bool:
+    """True for FLAC variants (``flac``/``flac-mp4``)."""
+    return codec in _LOSSLESS_CODECS or codec.startswith("flac")
+
+
+def _bitrate_kbps(info: dict[str, Any]) -> int:
+    """Bitrate from a download-info entry (0 when missing/invalid)."""
+    raw = info.get("bitrateInKbps", 0)
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return 0
+    return max(0, int(raw))
+
+
+def _content_type_for_codec(codec: str) -> str:
+    """Media type for ``StreamHandle.content_type`` from a Yandex codec."""
+    if _is_lossless_codec(codec):
+        return "audio/flac"
+    if codec in ("mp3", "mpeg"):
+        return "audio/mpeg"
+    if codec in ("aac", "aac-mp4", "he-aac", "he-aac-mp4"):
+        return "audio/aac"
+    if codec == "alac":
+        return "audio/alac"
+    if codec == "wav":
+        return "audio/wav"
+    return "audio/mpeg"
+
+
+def _preference_from_quality_name(name: str) -> _QualityPreference:
+    """Resolve config-style quality name (``MP3_320``, ``AAC_192``, ...)."""
+    normalized = (name or "").strip().upper()
+    if normalized in ("LOSSLESS", "FLAC"):
+        return _QUALITY_PREFERENCES[Quality.LOSSLESS]
+    if normalized == "MP3_64":
+        return _QualityPreference(False, 64, _MP3_FIRST_CODECS)
+    rank = quality_rank(normalized)
+    if rank is None:
+        raise ValueError(f"Unknown Yandex quality: {name!r}")
+    lossless, bits = rank
+    if lossless:
+        return _QUALITY_PREFERENCES[Quality.LOSSLESS]
+    target = max(1, bits // 1000)
+    if normalized.startswith("AAC"):
+        priority = _AAC_FIRST_CODECS
+    elif normalized.startswith("MP3"):
+        priority = _MP3_FIRST_CODECS
+    else:
+        priority = _AAC_FIRST_CODECS if target <= 192 else _MP3_FIRST_CODECS
+    return _QualityPreference(False, target, priority)
+
+
+def _preference_for_quality(
+    quality: Quality | None, configured: str
+) -> _QualityPreference:
+    """Map a request ``Quality`` (or configured default) to a preference."""
+    if quality is not None:
+        preference = _QUALITY_PREFERENCES.get(quality)
+        if preference is not None:
+            return preference
+    return _preference_from_quality_name(configured)
+
+
+def _codec_rank(codec: str, priority: tuple[str, ...]) -> int:
+    """Position of a codec in the preference order; unknown codecs rank last."""
+    try:
+        return priority.index(codec)
+    except ValueError:
+        return len(priority)
+
+
+def _pick_by_priority(
+    candidates: list[dict[str, Any]], priority: tuple[str, ...]
+) -> dict[str, Any]:
+    """Pick the candidate whose codec is earliest in ``priority``."""
+    return min(
+        candidates,
+        key=lambda info: _codec_rank(_normalize_codec(info.get("codec")), priority),
+    )
+
+
+def _select_download_info(
+    download_infos: list[dict[str, Any]], preference: _QualityPreference
+) -> dict[str, Any] | None:
+    """Choose one download-info variant for ``preference`` (never raises)."""
+    candidates = [info for info in download_infos if isinstance(info, dict)]
+    if not candidates:
+        return None
+
+    if preference.lossless:
+        lossless = [
+            info
+            for info in candidates
+            if _is_lossless_codec(_normalize_codec(info.get("codec")))
+        ]
+        if lossless:
+            best = max(_bitrate_kbps(info) for info in lossless)
+            tied = [info for info in lossless if _bitrate_kbps(info) == best]
+            return _pick_by_priority(tied, preference.codec_priority)
+        # ADR-0020: no FLAC (no Plus / track has no flac variant) -> best mp3.
+        mp3 = [
+            info
+            for info in candidates
+            if _normalize_codec(info.get("codec")) in ("mp3", "mpeg")
+        ]
+        pool = (
+            mp3
+            or [
+                info
+                for info in candidates
+                if not _is_lossless_codec(_normalize_codec(info.get("codec")))
+            ]
+            or candidates
+        )
+        best = max(_bitrate_kbps(info) for info in pool)
+        tied = [info for info in pool if _bitrate_kbps(info) == best]
+        return _pick_by_priority(tied, _MP3_FIRST_CODECS)
+
+    lossy = [
+        info
+        for info in candidates
+        if not _is_lossless_codec(_normalize_codec(info.get("codec")))
+    ]
+    pool = lossy or list(candidates)
+    target = preference.target_bitrate_kbps or 320
+    at_or_below = [info for info in pool if 0 < _bitrate_kbps(info) <= target]
+    if at_or_below:
+        best = max(_bitrate_kbps(info) for info in at_or_below)
+        tied = [info for info in at_or_below if _bitrate_kbps(info) == best]
+        return _pick_by_priority(tied, preference.codec_priority)
+    positive = [info for info in pool if _bitrate_kbps(info) > 0]
+    if positive:
+        lowest = min(_bitrate_kbps(info) for info in positive)
+        tied = [info for info in positive if _bitrate_kbps(info) == lowest]
+        return _pick_by_priority(tied, preference.codec_priority)
+    return _pick_by_priority(pool, preference.codec_priority)
+
+
+def _decode_encryption_blob(value: str, *, what: str) -> bytes:
+    """Decode a hex or base64 encryption key/IV value."""
+    text = value.strip()
+    if not text:
+        raise ValueError(f"Empty FLAC encryption {what}")
+    try:
+        if len(text) in (32, 48, 64) and _HEX_RE.match(text):
+            return bytes.fromhex(text)
+        return base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"Invalid FLAC encryption {what}") from exc
+
+
+def _encryption_params(info: dict[str, Any]) -> tuple[str, str | None] | None:
+    """Extract ``(key, iv)`` from download-info; None when unencrypted.
+
+    Supports both shapes seen in the wild:
+    - top-level ``key`` (hex, as in ``encraw``/get-file-info and the reference
+      ma-provider-yandex-music provider), zero IV when no ``iv`` is given;
+    - ``encryption`` dict with base64 ``key`` and optional base64 ``iv``
+      (the shape used by download-info and previous provider versions).
+    """
+    encryption = info.get("encryption")
+    key_raw: Any = None
+    iv_raw: Any = None
+    if isinstance(encryption, dict):
+        key_raw = encryption.get("key")
+        iv_raw = encryption.get("iv")
+    if not isinstance(key_raw, str) or not key_raw.strip():
+        key_raw = info.get("key")
+        iv_raw = info.get("iv") if isinstance(info.get("iv"), str) else iv_raw
+    if not isinstance(key_raw, str) or not key_raw.strip():
+        return None
+    iv = iv_raw if isinstance(iv_raw, str) and iv_raw.strip() else None
+    return key_raw, iv
+
+
+def _decryptor_for(info: dict[str, Any]) -> Any | None:
+    """Build an AES-CTR decryptor for an encrypted download-info entry."""
+    params = _encryption_params(info)
+    if params is None:
+        return None
+    key_raw, iv_raw = params
+    key = _decode_encryption_blob(key_raw, what="key")
+    if len(key) not in (16, 24, 32):
+        raise ValueError(f"Unsupported AES key length: {len(key)} bytes")
+    if iv_raw is None:
+        iv = bytes(16)
+    else:
+        iv = _decode_encryption_blob(iv_raw, what="iv")
+        if len(iv) == 12:
+            iv += bytes(4)
+        if len(iv) != 16:
+            raise ValueError(f"Unsupported AES-CTR IV length: {len(iv)} bytes")
+    return Cipher(algorithms.AES(key), modes.CTR(iv)).decryptor()
 
 
 class YandexProvider(MusicProvider):
@@ -63,16 +305,20 @@ class YandexProvider(MusicProvider):
 
         token — config["token"] или переменная окружения SUBSHIM_YANDEX_OAUTH_TOKEN.
         quality — config["extra"]["quality"] или SUBSHIM_YANDEX_QUALITY
-        (по умолчанию MP3_320).
+        (имя из core Quality, по умолчанию MP3_320).
         include_unavailable — config["extra"]["include_unavailable"] или
         SUBSHIM_YANDEX_INCLUDE_UNAVAILABLE (True/"true").
         api_client — опциональный внешний httpx.AsyncClient для тестов.
         """
         token = config.get("token") or os.environ.get("SUBSHIM_YANDEX_OAUTH_TOKEN", "")
         extra = config.get("extra", {})
-        self._quality = extra.get(
-            "quality", os.environ.get("SUBSHIM_YANDEX_QUALITY", DEFAULT_QUALITY)
+        configured_quality = (
+            extra.get("quality")
+            or os.environ.get("SUBSHIM_YANDEX_QUALITY")
+            or DEFAULT_QUALITY
         )
+        self._quality = str(configured_quality).strip() or DEFAULT_QUALITY
+        _preference_from_quality_name(self._quality)
         self._include_unavailable = (
             extra.get(
                 "include_unavailable",
@@ -407,29 +653,15 @@ class YandexProvider(MusicProvider):
                 return artist
         return None
 
-    def _codec_for_quality(self, quality: Quality | None) -> tuple[str, str]:
-        """Вернуть (codec, content_type) для запрошенного качества.
+    @staticmethod
+    def _decrypt_flac(data: bytes, info: dict[str, Any]) -> bytes:
+        """AES-CTR расшифровать поток (hex/base64 key, optional iv, zero IV).
 
-        LOSSLESS -> flac/audio/flac; все остальные (включая None) -> mp3/audio/mpeg.
+        Без ключа в download-info данные возвращаются как есть.
         """
-        if quality is Quality.LOSSLESS:
-            return "flac", "audio/flac"
-        return "mp3", "audio/mpeg"
-
-    def _decrypt_flac(self, data: bytes, encryption: dict[str, Any]) -> bytes:
-        """AES-CTR расшифровать FLAC-поток.
-
-        encryption содержит "key" (base64) и опционально "iv" (base64, 16 байт).
-        Блок шифрования — 16 байт. Без ключа данные возвращаются как есть.
-        """
-        key_b64 = encryption.get("key", "")
-        if not key_b64:
+        decryptor = _decryptor_for(info)
+        if decryptor is None:
             return data
-        key = base64.b64decode(key_b64)
-        iv_b64 = encryption.get("iv")
-        nonce = base64.b64decode(iv_b64) if iv_b64 else bytes(16)
-        cipher = Cipher(algorithms.AES(key), modes.CTR(nonce))
-        decryptor = cipher.decryptor()
         return decryptor.update(data) + decryptor.finalize()
 
     async def open_stream(
@@ -437,54 +669,62 @@ class YandexProvider(MusicProvider):
     ) -> StreamHandle:
         """Открыть стрим трека.
 
-        Выбирает вариант download-info по качеству (flac для LOSSLESS, иначе mp3).
-        FLAC-поток расшифровывается AES-CTR. При отсутствии запрошенного кодека —
-        fallback на лучший доступный стрим, никогда не падает.
+        ``quality`` — запрос, не обязательство (ADR-0020):
+        LOSSLESS -> flac (fallback: лучший mp3), HIGH -> ~320 kbps,
+        MEDIUM -> ~192 kbps, LOW -> ~96 kbps; None/UNKNOWN используют
+        настроенное ``extra.quality``. Для lossy выбирается лучший вариант не
+        выше целевого битрейта, при его отсутствии — ближайший доступный.
+        Зашифрованный поток расшифровывается AES-CTR (zero IV, hex key).
         """
         download_infos = await self._api.get_download_info(track_id)
         if not download_infos:
             raise ValueError(f"No download info for track: {track_id}")
 
-        codec, content_type = self._codec_for_quality(quality)
-
-        chosen = None
-        max_bitrate = -1
-        for info in download_infos:
-            info_codec = info.get("codec", "")
-            bitrate = info.get("bitrateInKbps", 0)
-            if info_codec == codec and bitrate > max_bitrate:
-                chosen = info
-                max_bitrate = bitrate
+        preference = _preference_for_quality(quality, self._quality)
+        chosen = _select_download_info(download_infos, preference)
         if chosen is None:
-            chosen = download_infos[0]
-            codec = chosen.get("codec", codec)
-            content_type = {
-                "flac": "audio/flac",
-                "mp3": "audio/mpeg",
-                "aac": "audio/aac",
-            }.get(codec, "audio/mpeg")
+            raise ValueError(f"No download info for track: {track_id}")
+
+        codec = _normalize_codec(chosen.get("codec"))
+        content_type = _content_type_for_codec(codec)
 
         direct_link = chosen.get("directLink")
-        if not direct_link:
+        if not isinstance(direct_link, str) or not direct_link:
             raise ValueError(f"No directLink for track: {track_id}")
 
-        response = await self._api._client.get(direct_link, follow_redirects=True)
+        decryptor = _decryptor_for(chosen)
+
+        request = self._api._client.build_request("GET", direct_link)
+        response = await self._api._client.send(
+            request, stream=True, follow_redirects=True
+        )
         if response.status_code != 200:
+            await response.aclose()
             raise ValueError(
                 f"Direct link fetch failed {response.status_code} for track: {track_id}"
             )
 
-        data = response.content
+        content_length_raw = response.headers.get("content-length")
+        try:
+            content_length = int(content_length_raw) if content_length_raw else None
+        except ValueError:
+            content_length = None
+        if content_length == 0:
+            content_length = None
 
-        if codec == "flac":
-            encryption = chosen.get("encryption") or {}
-            data = self._decrypt_flac(data, encryption)
-            content_type = "audio/flac"
-
-        content_length = len(data) or None
-
-        async def _iterator() -> Any:
-            yield data
+        async def _iterator() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in response.aiter_bytes():
+                    if decryptor is not None:
+                        chunk = decryptor.update(chunk)
+                    if chunk:
+                        yield chunk
+                if decryptor is not None:
+                    final = decryptor.finalize()
+                    if final:
+                        yield final
+            finally:
+                await response.aclose()
 
         return StreamHandle(
             iterator=_iterator(),
