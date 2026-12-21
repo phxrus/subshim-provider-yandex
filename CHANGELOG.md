@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-21
+
 ### Fixed
 - Quality-aware streaming: `YandexProvider.open_stream` now maps core `Quality` values to Yandex `download-info` variants (`LOW` -> ~96 kbps AAC-first, `MEDIUM` -> ~192 kbps AAC-first, `HIGH` -> 320 kbps MP3, `LOSSLESS` -> FLAC; `None`/`UNKNOWN` use `extra.quality`) instead of treating every non-lossless request as the same MP3. Lossless falls back to the best available MP3 when the account/track has no FLAC, encrypted streams are decrypted chunk-by-chunk with AES-CTR (hex key, zero IV, matching the reference provider; base64 `encryption.key`/`iv` remains supported), and invalid keys/IVs or direct-link failures raise `ValueError`.
 - Favourites now match the Yandex Music API: likes are read from `/users/{uid}/likes/tracks` (`result.library.tracks` TrackShort entries), writes use POST `likes/tracks/add-multiple` and `likes/tracks/remove` with a form `track-ids` field, and liked IDs resolve to tracks through chunked `/tracks` batches (50 ids per request). Unknown/removed track IDs and 404s are skipped, 401/token errors bubble up as `YandexAPIError`, and legacy likes/account response shapes remain supported.
