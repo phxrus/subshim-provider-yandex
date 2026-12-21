@@ -551,6 +551,48 @@ class YandexProvider(MusicProvider):
             modified if isinstance(modified, str) else None,
         )
 
+    @staticmethod
+    def _index_fetched_tracks(
+        fetched: list[dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        """Проиндексировать полные треки по ``id`` и ``<id>:<albumId>``."""
+        by_id: dict[str, dict[str, Any]] = {}
+        for track in fetched:
+            if not isinstance(track, dict) or track.get("id") is None:
+                continue
+            track_id = str(track["id"])
+            by_id.setdefault(track_id, track)
+            albums = track.get("albums")
+            if isinstance(albums, list) and albums:
+                first_album = albums[0]
+                if isinstance(first_album, dict) and first_album.get("id") is not None:
+                    by_id.setdefault(f"{track_id}:{first_album['id']}", track)
+        return by_id
+
+    async def _resolve_track_refs(self, track_refs: list[str]) -> list[dict[str, Any]]:
+        """Развернуть ссылки ``id``/``id:albumId`` в полные треки через ``/tracks``.
+
+        Дубликаты запрашиваются один раз; неизвестные/удалённые ID, которых
+        нет в ответе API, пропускаются. Порядок ссылок сохраняется.
+        """
+        requested: list[str] = []
+        seen: set[str] = set()
+        for track_ref in track_refs:
+            if track_ref and track_ref not in seen:
+                seen.add(track_ref)
+                requested.append(track_ref)
+        if not requested:
+            return []
+        fetched = await self._api.get_tracks(requested)
+        by_id = self._index_fetched_tracks(fetched)
+        resolved: list[dict[str, Any]] = []
+        for track_ref in track_refs:
+            base_id = track_ref.split(":", 1)[0]
+            track = by_id.get(track_ref) or by_id.get(base_id)
+            if track is not None:
+                resolved.append(track)
+        return resolved
+
     async def _resolve_playlist_tracks(
         self, raw_tracks: list[Any]
     ) -> list[dict[str, Any]]:
@@ -591,20 +633,7 @@ class YandexProvider(MusicProvider):
                 if request_id not in requested:
                     requested.append(request_id)
             fetched = await self._api.get_tracks(requested)
-            by_id: dict[str, dict[str, Any]] = {}
-            for track in fetched:
-                if not isinstance(track, dict) or track.get("id") is None:
-                    continue
-                track_id = str(track["id"])
-                by_id.setdefault(track_id, track)
-                albums = track.get("albums")
-                if isinstance(albums, list) and albums:
-                    first_album = albums[0]
-                    if (
-                        isinstance(first_album, dict)
-                        and first_album.get("id") is not None
-                    ):
-                        by_id.setdefault(f"{track_id}:{first_album['id']}", track)
+            by_id = self._index_fetched_tracks(fetched)
             for position, request_id in short_positions:
                 base_id = request_id.split(":", 1)[0]
                 resolved[position] = by_id.get(request_id) or by_id.get(base_id)
@@ -704,10 +733,10 @@ class YandexProvider(MusicProvider):
         uid = await self._api.get_account_uid()
         if not uid:
             return []
-        track_ids = await self._api.get_liked_tracks(uid)
-        if not track_ids:
+        track_refs = await self._api.get_liked_tracks(uid)
+        if not track_refs:
             return []
-        raw_tracks = await self._api.get_tracks(track_ids)
+        raw_tracks = await self._resolve_track_refs(track_refs)
         tracks: list[Track] = []
         for raw in raw_tracks:
             if not self._include_unavailable and raw.get("unavailable"):
@@ -717,17 +746,23 @@ class YandexProvider(MusicProvider):
 
     async def star(self, track_id: str) -> None:
         """Добавить трек в понравившиеся (идемпотентно)."""
+        raw_id = track_id.removeprefix(f"{self.id}:")
+        if not raw_id:
+            return
         uid = await self._api.get_account_uid()
         if not uid:
             return
-        await self._api.star_tracks(uid, [track_id])
+        await self._api.star_tracks(uid, [raw_id])
 
     async def unstar(self, track_id: str) -> None:
         """Удалить трек из понравившихся (идемпотентно)."""
+        raw_id = track_id.removeprefix(f"{self.id}:")
+        if not raw_id:
+            return
         uid = await self._api.get_account_uid()
         if not uid:
             return
-        await self._api.unstar_tracks(uid, [track_id])
+        await self._api.unstar_tracks(uid, [raw_id])
 
     async def get_cover(self, cover_id: str) -> bytes:
         """Получить обложку альбома.

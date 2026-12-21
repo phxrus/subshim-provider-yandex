@@ -9,6 +9,9 @@ import httpx
 
 BASE_URL = "https://api.music.yandex.net"
 _COVER_URL_TEMPLATE = "https://avatars.yandex.net/get-music-cover/{cover_uri}/{size}"
+# Yandex /tracks and likes writes accept a bounded list of track ids. Chunk
+# larger requests at the same batch size as the reference provider (50).
+TRACKS_BATCH_SIZE = 50
 
 
 class YandexAPIError(Exception):
@@ -57,9 +60,12 @@ class YandexAPI:
         method: str = "GET",
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         url = f"{BASE_URL}{path}"
-        response = await self._client.request(method, url, params=params, json=json)
+        response = await self._client.request(
+            method, url, params=params, json=json, data=data
+        )
         if response.status_code == 204:
             return {}
         if response.status_code != 200:
@@ -67,16 +73,18 @@ class YandexAPI:
                 f"Yandex API error {response.status_code}", response.status_code
             )
         try:
-            data = response.json()
+            payload = response.json()
         except ValueError as exc:
             raise YandexAPIError(f"Invalid JSON: {exc}", response.status_code) from exc
-        if "error" in data:
-            error = data["error"] if isinstance(data["error"], dict) else {}
+        if isinstance(payload, dict) and "error" in payload:
+            error = payload["error"] if isinstance(payload["error"], dict) else {}
             raise YandexAPIError(
                 error.get("message", "Yandex API error"),
                 error.get("code", response.status_code),
             )
-        return data  # type: ignore[no-any-return]
+        if not isinstance(payload, dict):
+            raise YandexAPIError("Invalid JSON: expected object", response.status_code)
+        return payload  # type: ignore[no-any-return]
 
     async def search_tracks(
         self, query: str, *, page: int = 0, limit: int = 20
@@ -112,11 +120,48 @@ class YandexAPI:
     async def get_tracks(self, track_ids: list[str]) -> list[dict[str, Any]]:
         """Пакетно получить треки по списку ID через ``/tracks``.
 
-        Возможны дубликаты/несуществующие ID — пропускаем их, не падая.
+        Дубликаты сохраняются в ответе, а список запросов режется на батчи
+        по :data:`TRACKS_BATCH_SIZE`. Неизвестные/удалённые ID пропускаются:
+        Yandex просто не включает их в ``result``, а если батч целиком
+        отвечает 404, запросы повторяются по одному, чтобы валидные треки
+        из батча всё равно разрешились.
         """
         if not track_ids:
             return []
-        data = await self._request("/tracks", params={"track-ids": ",".join(track_ids)})
+        tracks: list[dict[str, Any]] = []
+        for start in range(0, len(track_ids), TRACKS_BATCH_SIZE):
+            batch = track_ids[start : start + TRACKS_BATCH_SIZE]
+            tracks.extend(await self._get_tracks_batch(batch))
+        return tracks
+
+    async def _get_tracks_batch(self, track_ids: list[str]) -> list[dict[str, Any]]:
+        """Один батч ``/tracks`` с fallback по одному ID при 404."""
+        try:
+            data = await self._request(
+                "/tracks", params={"track-ids": ",".join(track_ids)}
+            )
+        except YandexAPIError as exc:
+            if exc.code != 404:
+                raise
+            if len(track_ids) == 1:
+                return []
+            tracks: list[dict[str, Any]] = []
+            for track_id in track_ids:
+                try:
+                    item = await self._request(
+                        "/tracks", params={"track-ids": track_id}
+                    )
+                except YandexAPIError as item_exc:
+                    if item_exc.code == 404:
+                        continue
+                    raise
+                tracks.extend(self._track_items(item))
+            return tracks
+        return self._track_items(data)
+
+    @staticmethod
+    def _track_items(data: dict[str, Any]) -> list[dict[str, Any]]:
+        """Список треков из ``result`` ответа ``/tracks``."""
         result = data.get("result")
         if isinstance(result, list):
             return [t for t in result if isinstance(t, dict)]
@@ -153,7 +198,7 @@ class YandexAPI:
         return []
 
     async def get_account_uid(self) -> str | None:
-        """UID владельца аккаунта (нужен для запроса плейлистов).
+        """UID владельца аккаунта (нужен для likes и плейлистов).
 
         Yandex отдаёт ``result.account.uid`` на ``/account/status`` (в старых
         ответах/моках встречается ``result.uid``). Если ``/account/status``
@@ -178,9 +223,14 @@ class YandexAPI:
         return None
 
     async def get_liked_tracks(self, uid: str) -> list[str]:
-        """Список ID понравившихся треков пользователя.
+        """Список ссылок на понравившиеся треки пользователя.
 
-        ``/users/{uid}/likes/tracks`` — результат со списком track id. Пусто/404 -> [].
+        ``GET /users/{uid}/likes/tracks`` отдаёт
+        ``result.library.tracks`` — список TrackShort (``id``/``albumId``/
+        ``timestamp``). Возвращаем ссылки ``"<id>:<albumId>"`` (или просто
+        ``"<id>"`` без альбома) для батч-резолва через ``/tracks``.
+        Legacy/mock-формы (``result`` списком ID/TrackShort или
+        ``result.tracks``) тоже поддерживаются. Пусто/404 -> [].
         """
         try:
             data = await self._request(f"/users/{uid}/likes/tracks")
@@ -189,33 +239,86 @@ class YandexAPI:
                 return []
             raise
         result = data.get("result")
+        entries: list[Any] = []
         if isinstance(result, list):
-            return [str(t) for t in result]
+            entries = result
         if isinstance(result, dict):
-            tracks = result.get("tracks")
+            library = result.get("library")
+            source = library if isinstance(library, dict) else result
+            tracks = source.get("tracks")
             if isinstance(tracks, list):
-                return [str(t) for t in tracks]
-        return []
+                entries = tracks
+        track_refs: list[str] = []
+        for entry in entries:
+            track_ref = self._liked_track_ref(entry)
+            if track_ref is not None:
+                track_refs.append(track_ref)
+        return track_refs
+
+    @staticmethod
+    def _liked_track_ref(entry: Any) -> str | None:
+        """Ссылка ``id``/``id:albumId`` из элемента likes (TrackShort/dict/ID)."""
+        if isinstance(entry, bool):
+            return None
+        if isinstance(entry, int | str):
+            value = str(entry)
+            return value or None
+        if not isinstance(entry, dict):
+            return None
+        nested = entry.get("track")
+        source = entry
+        if source.get("id") is None and isinstance(nested, dict):
+            source = nested
+        raw_id = source.get("id")
+        if raw_id is None:
+            return None
+        track_id = str(raw_id)
+        if not track_id:
+            return None
+        album_id = source.get("albumId")
+        if album_id is None:
+            album_id = source.get("album_id")
+        if album_id is None and isinstance(nested, dict):
+            albums = nested.get("albums")
+            if isinstance(albums, list) and albums:
+                first_album = albums[0]
+                if isinstance(first_album, dict):
+                    album_id = first_album.get("id")
+        if album_id is not None and str(album_id):
+            return f"{track_id}:{album_id}"
+        return track_id
+
+    async def _like_action(self, uid: str, track_ids: list[str], action: str) -> None:
+        """POST likes-действие батчами; неизвестный трек (404) не роняет."""
+        if not track_ids:
+            return
+        path = f"/users/{uid}/likes/tracks/{action}"
+        for start in range(0, len(track_ids), TRACKS_BATCH_SIZE):
+            batch = track_ids[start : start + TRACKS_BATCH_SIZE]
+            try:
+                await self._request(
+                    path,
+                    method="POST",
+                    data={"track-ids": ",".join(batch)},
+                )
+            except YandexAPIError as exc:
+                if exc.code == 404:
+                    continue
+                raise
 
     async def star_tracks(self, uid: str, track_ids: list[str]) -> None:
-        """Добавить треки в понравившиеся (idempotent)."""
-        if not track_ids:
-            return
-        await self._request(
-            f"/users/{uid}/likes/tracks",
-            method="POST",
-            json={"track_ids": track_ids},
-        )
+        """Добавить треки в понравившиеся через ``likes/tracks/add-multiple``.
+
+        Yandex принимает POST с form-полем ``track-ids`` (ID через запятую).
+        """
+        await self._like_action(uid, track_ids, "add-multiple")
 
     async def unstar_tracks(self, uid: str, track_ids: list[str]) -> None:
-        """Удалить треки из понравившихся (idempotent)."""
-        if not track_ids:
-            return
-        await self._request(
-            f"/users/{uid}/likes/tracks",
-            method="DELETE",
-            json={"track_ids": track_ids},
-        )
+        """Удалить треки из понравившихся через ``likes/tracks/remove``.
+
+        Yandex принимает POST с form-полем ``track-ids`` (ID через запятую).
+        """
+        await self._like_action(uid, track_ids, "remove")
 
     async def get_playlists(self, uid: str) -> list[dict[str, Any]]:
         """Список плейлистов пользователя.
