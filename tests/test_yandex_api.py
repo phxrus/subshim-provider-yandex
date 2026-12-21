@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -345,6 +346,381 @@ async def test_get_account_uid_falls_back_to_legacy_account() -> None:
         await api.close()
 
     assert captured == ["/account/status", "/account"]
+
+
+@pytest.mark.asyncio
+async def test_get_liked_tracks_library_shape() -> None:
+    captured: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.method, request.url.path))
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "library": {
+                        "uid": 12345,
+                        "revision": 7,
+                        "tracks": [
+                            {
+                                "id": "1",
+                                "albumId": "al1",
+                                "timestamp": "2026-01-01T00:00:00+00:00",
+                            },
+                            {"id": "2", "albumId": "", "timestamp": "2026-01-02"},
+                            {"id": 3, "albumId": 10, "timestamp": "2026-01-03"},
+                        ],
+                    }
+                }
+            },
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        tracks = await api.get_liked_tracks("12345")
+    finally:
+        await api.close()
+
+    assert tracks == ["1:al1", "2", "3:10"]
+    assert captured == [("GET", "/users/12345/likes/tracks")]
+
+
+@pytest.mark.asyncio
+async def test_get_liked_tracks_legacy_list_shape() -> None:
+    transport = _make_transport({"result": ["1", "3"]})
+    api = YandexAPI("token", client=httpx.AsyncClient(transport=transport))
+    try:
+        assert await api.get_liked_tracks("12345") == ["1", "3"]
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_liked_tracks_legacy_tracks_shape() -> None:
+    transport = _make_transport(
+        {"result": {"tracks": [{"id": "1", "albumId": "al1"}, "3"]}}
+    )
+    api = YandexAPI("token", client=httpx.AsyncClient(transport=transport))
+    try:
+        assert await api.get_liked_tracks("12345") == ["1:al1", "3"]
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_liked_tracks_404_returns_empty() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404, json={"error": {"message": "not found", "code": 404}}, request=request
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.get_liked_tracks("12345") == []
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_liked_tracks_401_raises() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"error": {"message": "unauthorized", "code": 401}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        with pytest.raises(YandexAPIError) as exc_info:
+            await api.get_liked_tracks("12345")
+    finally:
+        await api.close()
+
+    assert exc_info.value.code == 401
+
+
+@pytest.mark.asyncio
+async def test_star_tracks_posts_form_to_add_multiple() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"result": {"revision": 2}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        await api.star_tracks("12345", ["1", "2:al2"])
+    finally:
+        await api.close()
+
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert request.url.path == "/users/12345/likes/tracks/add-multiple"
+    assert request.headers["content-type"].startswith(
+        "application/x-www-form-urlencoded"
+    )
+    assert parse_qs(request.content.decode()) == {"track-ids": ["1,2:al2"]}
+
+
+@pytest.mark.asyncio
+async def test_unstar_tracks_posts_form_to_remove() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"result": {"revision": 3}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        await api.unstar_tracks("12345", ["1"])
+    finally:
+        await api.close()
+
+    assert len(captured) == 1
+    request = captured[0]
+    assert request.method == "POST"
+    assert request.url.path == "/users/12345/likes/tracks/remove"
+    assert request.headers["content-type"].startswith(
+        "application/x-www-form-urlencoded"
+    )
+    assert parse_qs(request.content.decode()) == {"track-ids": ["1"]}
+
+
+@pytest.mark.asyncio
+async def test_like_writes_empty_track_ids_is_noop() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"result": {}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        await api.star_tracks("12345", [])
+        await api.unstar_tracks("12345", [])
+    finally:
+        await api.close()
+
+    assert captured == []
+
+
+@pytest.mark.asyncio
+async def test_like_writes_batch_over_limit() -> None:
+    captured: list[httpx.Request] = []
+    track_ids = [str(index) for index in range(1, 121)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200, json={"result": {"revision": len(captured)}}, request=request
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        await api.star_tracks("12345", track_ids)
+        await api.unstar_tracks("12345", track_ids)
+    finally:
+        await api.close()
+
+    assert [request.url.path for request in captured] == [
+        "/users/12345/likes/tracks/add-multiple",
+        "/users/12345/likes/tracks/add-multiple",
+        "/users/12345/likes/tracks/add-multiple",
+        "/users/12345/likes/tracks/remove",
+        "/users/12345/likes/tracks/remove",
+        "/users/12345/likes/tracks/remove",
+    ]
+    assert all(request.method == "POST" for request in captured)
+    for request in captured:
+        ids = parse_qs(request.content.decode())["track-ids"][0].split(",")
+        assert len(ids) <= 50
+    assert [
+        len(parse_qs(request.content.decode())["track-ids"][0].split(","))
+        for request in captured[:3]
+    ] == [50, 50, 20]
+
+
+@pytest.mark.asyncio
+async def test_star_tracks_404_is_noop() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404, json={"error": {"message": "not found", "code": 404}}, request=request
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        await api.star_tracks("12345", ["999"])
+        await api.unstar_tracks("12345", ["999"])
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_star_tracks_401_raises() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"error": {"message": "unauthorized", "code": 401}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        with pytest.raises(YandexAPIError) as exc_info:
+            await api.star_tracks("12345", ["1"])
+    finally:
+        await api.close()
+
+    assert exc_info.value.code == 401
+
+
+@pytest.mark.asyncio
+async def test_get_tracks_batches_over_limit() -> None:
+    captured: list[httpx.Request] = []
+    track_ids = [str(index) for index in range(1, 121)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        wanted = [
+            part.split(":", 1)[0]
+            for part in request.url.params.get("track-ids", "").split(",")
+            if part
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "result": [
+                    {
+                        "id": track_id,
+                        "title": f"Track {track_id}",
+                        "artists": [{"id": "a1", "name": "Artist"}],
+                        "albums": [],
+                    }
+                    for track_id in wanted
+                ]
+            },
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        tracks = await api.get_tracks(track_ids)
+    finally:
+        await api.close()
+
+    assert [track["id"] for track in tracks] == track_ids
+    assert len(captured) == 3
+    assert [
+        len(request.url.params["track-ids"].split(",")) for request in captured
+    ] == [50, 50, 20]
+    assert all(request.method == "GET" for request in captured)
+    assert all(request.url.path == "/tracks" for request in captured)
+
+
+@pytest.mark.asyncio
+async def test_get_tracks_empty_is_noop() -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"result": []}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.get_tracks([]) == []
+    finally:
+        await api.close()
+
+    assert captured == []
+
+
+@pytest.mark.asyncio
+async def test_get_tracks_batch_404_falls_back_to_individual_ids() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        track_ids = request.url.params.get("track-ids", "")
+        captured.append(track_ids)
+        if "," in track_ids:
+            return httpx.Response(
+                404,
+                json={"error": {"message": "not found", "code": 404}},
+                request=request,
+            )
+        if track_ids == "1":
+            return httpx.Response(200, json={"result": [TRACK1]}, request=request)
+        return httpx.Response(
+            404, json={"error": {"message": "not found", "code": 404}}, request=request
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        tracks = await api.get_tracks(["1", "999"])
+    finally:
+        await api.close()
+
+    assert tracks == [TRACK1]
+    assert captured == ["1,999", "1", "999"]
+
+
+@pytest.mark.asyncio
+async def test_get_tracks_single_404_returns_empty() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.params.get("track-ids", ""))
+        return httpx.Response(
+            404, json={"error": {"message": "not found", "code": 404}}, request=request
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.get_tracks(["999"]) == []
+    finally:
+        await api.close()
+
+    assert captured == ["999"]
+
+
+@pytest.mark.asyncio
+async def test_get_tracks_skips_missing_ids() -> None:
+    transport = _make_transport({"result": [TRACK1]})
+    api = YandexAPI("token", client=httpx.AsyncClient(transport=transport))
+    try:
+        tracks = await api.get_tracks(["1", "999"])
+    finally:
+        await api.close()
+
+    assert tracks == [TRACK1]
 
 
 @pytest.mark.asyncio

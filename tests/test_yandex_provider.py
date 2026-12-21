@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from typing import Any
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -11,7 +12,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from subshim.core.models import Lyrics, LyricsLine, Quality
 from subshim.core.provider import MusicProvider
-from subshim_provider_yandex.api import YandexAPI
+from subshim_provider_yandex.api import YandexAPI, YandexAPIError
 from subshim_provider_yandex.provider import (
     ProviderFeature,
     YandexProvider,
@@ -1047,36 +1048,96 @@ def _make_fav_transport(
     liked: list[str] | None = None,
     tracks: list[dict[str, Any]] | None = None,
     account_status: int = 200,
+    likes_status: int = 200,
+    requests: list[httpx.Request] | None = None,
 ) -> httpx.MockTransport:
     if liked is None:
         liked = ["1", "3"]
     if tracks is None:
         tracks = RAW_TRACKS
+    tracks_by_id = {str(track.get("id")): track for track in tracks}
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if requests is not None:
+            requests.append(request)
         path = request.url.path
-        if path == "/account":
+        if path == "/account/status":
             if account_status == 404:
                 return httpx.Response(
                     404,
                     json={"error": {"message": "not found", "code": 404}},
                     request=request,
                 )
-            return httpx.Response(200, json={"result": {"uid": uid}}, request=request)
-        if path == f"/users/{uid}/likes/tracks":
-            if request.method in ("POST", "DELETE"):
-                return httpx.Response(204, json={}, request=request)
-            return httpx.Response(200, json={"result": liked}, request=request)
-        if path == "/tracks":
-            params = dict(request.url.params)
-            wanted = (
-                set(params.get("track-ids", "").split(","))
-                if params.get("track-ids")
-                else set()
-            )
             return httpx.Response(
                 200,
-                json={"result": [t for t in tracks if str(t.get("id")) in wanted]},
+                json={"result": {"account": {"uid": uid}}},
+                request=request,
+            )
+        if path == f"/users/{uid}/likes/tracks":
+            if likes_status != 200:
+                return httpx.Response(
+                    likes_status,
+                    json={
+                        "error": {
+                            "message": "error",
+                            "code": likes_status,
+                        }
+                    },
+                    request=request,
+                )
+            entries: list[dict[str, Any]] = []
+            for index, liked_id in enumerate(liked):
+                base_id = liked_id.split(":", 1)[0]
+                track = tracks_by_id.get(base_id)
+                albums = track.get("albums") if isinstance(track, dict) else None
+                entry: dict[str, Any] = {
+                    "id": base_id,
+                    "timestamp": f"2026-01-{index + 1:02d}T00:00:00+00:00",
+                }
+                if (
+                    isinstance(albums, list)
+                    and albums
+                    and isinstance(albums[0], dict)
+                    and albums[0].get("id") is not None
+                ):
+                    entry["albumId"] = str(albums[0]["id"])
+                entries.append(entry)
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "library": {"uid": uid, "revision": 1, "tracks": entries}
+                    }
+                },
+                request=request,
+            )
+        if (
+            path == f"/users/{uid}/likes/tracks/add-multiple"
+            and request.method == "POST"
+        ):
+            return httpx.Response(
+                200, json={"result": {"revision": 2}}, request=request
+            )
+        if path == f"/users/{uid}/likes/tracks/remove" and request.method == "POST":
+            return httpx.Response(
+                200, json={"result": {"revision": 3}}, request=request
+            )
+        if path == "/tracks":
+            params = dict(request.url.params)
+            wanted = [
+                part.split(":", 1)[0]
+                for part in params.get("track-ids", "").split(",")
+                if part
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        tracks_by_id[track_id]
+                        for track_id in wanted
+                        if track_id in tracks_by_id
+                    ]
+                },
                 request=request,
             )
         return httpx.Response(
@@ -1090,24 +1151,75 @@ def _make_fav_transport(
 
 @pytest.mark.asyncio
 async def test_get_starred_round_trip_star_unstar() -> None:
-    """list → star → unstar: likes read, add and remove via the same endpoint."""
-    transport = _make_fav_transport()
-    client = httpx.AsyncClient(transport=transport)
-    provider = YandexProvider(
-        {"token": "t", "extra": {"include_unavailable": False}}, api_client=client
-    )
-    provider._api = __import__(
-        "subshim_provider_yandex.api", fromlist=["YandexAPI"]
-    ).YandexAPI("t", client=client)
+    """list → star → unstar через реальные likes endpoints и form track-ids."""
+    requests: list[httpx.Request] = []
+    transport = _make_fav_transport(requests=requests)
+    provider = _make_provider(transport, include_unavailable=False)
     try:
         starred = await provider.get_starred()
         assert [t.id for t in starred] == ["yandex:1", "yandex:3"]
         assert starred[0].title == "Track One"
 
         await provider.star("yandex:1")
-        await provider.unstar("yandex:3")
+        await provider.unstar("3")
     finally:
         await provider.close()
+
+    paths = [(r.method, r.url.path) for r in requests]
+    assert paths == [
+        ("GET", "/account/status"),
+        ("GET", "/users/12345/likes/tracks"),
+        ("GET", "/tracks"),
+        ("GET", "/account/status"),
+        ("POST", "/users/12345/likes/tracks/add-multiple"),
+        ("GET", "/account/status"),
+        ("POST", "/users/12345/likes/tracks/remove"),
+    ]
+    star_body = parse_qs(requests[4].content.decode())
+    unstar_body = parse_qs(requests[6].content.decode())
+    assert star_body == {"track-ids": ["1"]}
+    assert unstar_body == {"track-ids": ["3"]}
+
+
+@pytest.mark.asyncio
+async def test_get_starred_actual_shape_preserves_liked_order() -> None:
+    transport = _make_fav_transport(liked=["3", "1"])
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        starred = await provider.get_starred()
+    finally:
+        await provider.close()
+
+    assert [t.id for t in starred] == ["yandex:3", "yandex:1"]
+
+
+@pytest.mark.asyncio
+async def test_get_starred_legacy_shapes_supported() -> None:
+    """Legacy /account uid fallback and flat-list likes response keep working."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/account/status":
+            return httpx.Response(404, json={"error": {"code": 404}}, request=request)
+        if request.url.path == "/account":
+            return httpx.Response(200, json={"result": {"uid": 12345}}, request=request)
+        if request.url.path == "/users/12345/likes/tracks":
+            return httpx.Response(200, json={"result": ["1", "3"]}, request=request)
+        if request.url.path == "/tracks":
+            wanted = set(request.url.params.get("track-ids", "").split(","))
+            return httpx.Response(
+                200,
+                json={"result": [t for t in RAW_TRACKS if str(t.get("id")) in wanted]},
+                request=request,
+            )
+        return httpx.Response(404, json={"error": {"code": 404}}, request=request)
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        starred = await provider.get_starred()
+    finally:
+        await provider.close()
+
+    assert [t.id for t in starred] == ["yandex:1", "yandex:3"]
 
 
 @pytest.mark.asyncio
@@ -1122,12 +1234,18 @@ async def test_get_starred_no_uid_returns_empty() -> None:
 
 @pytest.mark.asyncio
 async def test_get_starred_empty_returns_empty() -> None:
-    transport = _make_fav_transport(liked=[])
+    requests: list[httpx.Request] = []
+    transport = _make_fav_transport(liked=[], requests=requests)
     provider = _make_provider(transport, include_unavailable=False)
     try:
         assert await provider.get_starred() == []
     finally:
         await provider.close()
+
+    assert [request.url.path for request in requests] == [
+        "/account/status",
+        "/users/12345/likes/tracks",
+    ]
 
 
 @pytest.mark.asyncio
@@ -1142,6 +1260,136 @@ async def test_star_and_unstar_idempotent() -> None:
         await provider.unstar("yandex:1")
     finally:
         await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_star_and_unstar_unknown_track_404_is_noop() -> None:
+    """404 на likes-запись (неизвестный ID) не роняет star/unstar."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/account/status":
+            return httpx.Response(
+                200,
+                json={"result": {"account": {"uid": 12345}}},
+                request=request,
+            )
+        return httpx.Response(
+            404,
+            json={"error": {"message": "not found", "code": 404}},
+            request=request,
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        await provider.star("999")
+        await provider.unstar("999")
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_starred_skips_unknown_track_id() -> None:
+    """Лайк удалённого/неизвестного трека пропускается, остальные остаются."""
+    transport = _make_fav_transport(liked=["1", "999", "3"])
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        starred = await provider.get_starred()
+    finally:
+        await provider.close()
+
+    assert [t.id for t in starred] == ["yandex:1", "yandex:3"]
+
+
+@pytest.mark.asyncio
+async def test_get_starred_likes_404_returns_empty() -> None:
+    transport = _make_fav_transport(likes_status=404)
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        assert await provider.get_starred() == []
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_starred_401_raises() -> None:
+    """401/token error пробрасывается как YandexAPIError, как в остальном API."""
+    transport = _make_fav_transport(likes_status=401)
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        with pytest.raises(YandexAPIError) as exc_info:
+            await provider.get_starred()
+    finally:
+        await provider.close()
+
+    assert exc_info.value.code == 401
+
+
+@pytest.mark.asyncio
+async def test_get_starred_batches_tracks_over_limit() -> None:
+    """120 лайков резолвятся батчами по 50 через /tracks."""
+    liked = [str(index) for index in range(1, 121)]
+    tracks = [
+        {
+            "id": track_id,
+            "title": f"Track {track_id}",
+            "artists": [{"id": "a1", "name": "Artist"}],
+            "albums": [{"id": f"al{track_id}", "title": "Album"}],
+            "durationMs": 1000,
+        }
+        for track_id in liked
+    ]
+    tracks_by_id = {track["id"]: track for track in tracks}
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/account/status":
+            return httpx.Response(
+                200,
+                json={"result": {"account": {"uid": 12345}}},
+                request=request,
+            )
+        if request.url.path == "/users/12345/likes/tracks":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "library": {
+                            "uid": 12345,
+                            "revision": 1,
+                            "tracks": [
+                                {"id": track_id, "albumId": f"al{track_id}"}
+                                for track_id in liked
+                            ],
+                        }
+                    }
+                },
+                request=request,
+            )
+        if request.url.path == "/tracks":
+            wanted = [
+                part.split(":", 1)[0]
+                for part in request.url.params.get("track-ids", "").split(",")
+                if part
+            ]
+            return httpx.Response(
+                200,
+                json={"result": [tracks_by_id[track_id] for track_id in wanted]},
+                request=request,
+            )
+        return httpx.Response(404, json={"error": {"code": 404}}, request=request)
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        starred = await provider.get_starred()
+    finally:
+        await provider.close()
+
+    assert [t.id for t in starred] == [f"yandex:{track_id}" for track_id in liked]
+    batch_requests = [r for r in requests if r.url.path == "/tracks"]
+    assert len(batch_requests) == 3
+    batch_sizes = [len(r.url.params["track-ids"].split(",")) for r in batch_requests]
+    assert batch_sizes == [50, 50, 20]
 
 
 @pytest.mark.asyncio
@@ -1166,6 +1414,13 @@ async def test_get_starred_include_unavailable_returns_all() -> None:
         assert [t.id for t in starred] == ["yandex:1", "yandex:2", "yandex:3"]
     finally:
         await provider.close()
+
+
+def test_provider_declares_starred() -> None:
+    assert ProviderFeature.STARRED in YandexProvider.capabilities
+    assert "get_starred" in YandexProvider.__dict__
+    assert "star" in YandexProvider.__dict__
+    assert "unstar" in YandexProvider.__dict__
 
 
 @pytest.mark.asyncio
