@@ -907,15 +907,6 @@ wheels = [
 ]
 
 [[package]]
-name = "python-multipart"
-version = "0.0.34"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7e/c0/c753d487a83d873f6946cee6cbc26cea3fe59a476ad0de99a14938a2fbd8/python_multipart-0.0.34.tar.gz", hash = "sha256:b998ae90ca6e1e363261ce2e0e230281b8af53867b757970abd69ee9edcd843a", size = 52456, upload-time = "2026-11-16T10:40:38.261Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f5/0e/090c52b122d8ec5fa37942c1410fea9cf04ce98bca0c84dde7f0aa11594d/python_multipart-0.0.34-py3-none-any.whl", hash = "sha256:ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91", size = 32585, upload-time = "2026-11-16T10:40:37.119Z" },
-]
-
-[[package]]
 name = "pyyaml"
 version = "6.0.4"
 source = { registry = "https://pypi.org/simple" }
@@ -1050,7 +1041,7 @@ wheels = [
 
 [[package]]
 name = "subshim"
-version = "0.4.0"
+version = "1.0.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -1060,16 +1051,15 @@ dependencies = [
     { name = "prometheus-client" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
-    { name = "python-multipart" },
     { name = "pyyaml" },
     { name = "rich" },
     { name = "structlog" },
     { name = "typer" },
     { name = "uvicorn", extra = ["standard"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5e/b8/d624cabab5aada1211e4c02a73aab2f2087228342c54828c44774006bbdf/subshim-0.4.0.tar.gz", hash = "sha256:a4300f6961f71c08ae5ccbe1d1720f723396145af854b6c260531cb8e45290f2", size = 519701, upload-time = "2026-12-20T03:47:04.52Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a9/7f/71184be20d9a1cc0ce50f513906adfaaaf1acd12098dd6431c5c8c00686e/subshim-1.0.2.tar.gz", hash = "sha256:ac48238aa76b4914dadc75f8596a8a2683bf7df9605fe9956984bf44c25ebf7a", size = 753137, upload-time = "2026-12-21T22:33:06.082Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e9/7e/83df1f745f8fc00ae24a8388e4c76ede490f79befed657bc5b42a5664736/subshim-0.4.0-py3-none-any.whl", hash = "sha256:05922c6eaff2e97ccca9942c31af0be47054e93cc1084160dd113a58415ba0fc", size = 145174, upload-time = "2026-12-20T03:47:03.035Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/92/c68f93d450403a8d598fd9b021dda5a89a386cba3dd9032abc420be525b6/subshim-1.0.2-py3-none-any.whl", hash = "sha256:bb1ed1ab664dd263f7c263d59fb22ca6b05992c8b5e1e1b1c9e06f95dbe0d370", size = 195005, upload-time = "2026-12-21T22:33:04.466Z" },
 ]
 
 [package.optional-dependencies]
@@ -1109,7 +1099,7 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
     { name = "pytest-mock", marker = "extra == 'dev'", specifier = ">=3.14.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5.0" },
-    { name = "subshim", specifier = ">=0.4.0" },
+    { name = "subshim", specifier = ">=1.0.2" },
     { name = "subshim", extras = ["testkit"], marker = "extra == 'testkit'", specifier = ">=0.4.0" },
 ]
 provides-extras = ["subshim-plugin-api-1", "dev", "testkit"]

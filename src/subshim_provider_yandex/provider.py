@@ -286,6 +286,7 @@ class YandexProvider(MusicProvider):
     capabilities: ClassVar[frozenset[ProviderFeature]] = frozenset(
         {
             ProviderFeature.SEARCH,
+            ProviderFeature.SEARCH_OFFSETS,
             ProviderFeature.GET_TRACK,
             ProviderFeature.GET_ALBUM,
             ProviderFeature.GET_ARTIST,
@@ -413,6 +414,46 @@ class YandexProvider(MusicProvider):
             local_path="",
         )
 
+    def _artist_from_search(self, raw: dict[str, Any]) -> Artist | None:
+        """ПреобразоватьArtist из /search type=artist в Artist (None если нет id/name)."""
+        artist_id = self._artist_id(raw)
+        name = raw.get("name")
+        if not name or artist_id is None:
+            return None
+        cover_uri = raw.get("cover") or raw.get("coverUri")
+        return Artist(
+            id=f"{self.id}:{artist_id}",
+            provider=self.id,
+            name=name,
+            cover_url=f"yandex:cover:{cover_uri}" if cover_uri else None,
+            album_count=0,
+            track_count=0,
+        )
+
+    def _album_from_search(self, raw: dict[str, Any]) -> Album:
+        """Преобразовать Album из /search type=album."""
+        artists = raw.get("artists", [])
+        artist_name = ", ".join(
+            a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")
+        )
+        first = artists[0] if artists and isinstance(artists[0], dict) else None
+        artist_id = self._artist_id(first) if first is not None else None
+        cover_uri = raw.get("coverUri")
+        album_id = raw.get("id")
+        return Album(
+            id=f"{self.id}:{album_id}"
+            if album_id is not None
+            else f"{self.id}:{raw.get('title', '')}",
+            provider=self.id,
+            title=raw.get("title", ""),
+            artist=artist_name,
+            year=raw.get("year"),
+            cover_url=f"yandex:cover:{cover_uri}" if cover_uri else None,
+            track_count=raw.get("trackCount") or 0,
+            duration_seconds=0,
+            tracks=[],
+        )
+
     async def search(self, query: str, *, limit: int = 20) -> list[Track]:
         """Поиск треков с фильтрацией unavailable (если не include_unavailable)."""
         raw_items = await self._api.search_tracks(query, page=0, limit=limit)
@@ -498,6 +539,72 @@ class YandexProvider(MusicProvider):
 
         return SearchResult(
             tracks=tracks[:limit],
+            artists=artists[:artist_count],
+            albums=albums[:album_count],
+        )
+
+    async def search_page(
+        self,
+        query: str,
+        *,
+        song_count: int = 20,
+        song_offset: int = 0,
+        artist_count: int = 10,
+        artist_offset: int = 0,
+        album_count: int = 10,
+        album_offset: int = 0,
+    ) -> Any:
+        """Поиск с постраничными оффсетами для каждого типа (Yandex /search).
+
+        Yandex /search поддерживает ``type`` + ``page`` + ``limit``, поэтому
+        каждый тип запрашивается отдельно со своим оффсетом и лимитом. Отрицательные
+        оффсеты и лимиты<=0 нормализуются в 0/пустой результат.
+        """
+        from subshim.core.provider import SearchResult
+
+        # Нормализуем оффсеты: Yandex page>=0; отрицательные -> 0.
+        song_offset = max(song_offset, 0)
+        artist_offset = max(artist_offset, 0)
+        album_offset = max(album_offset, 0)
+
+        tracks: list[Track] = []
+        if song_count > 0:
+            raw_tracks = await self._api.search(
+                query, type_="track", page=song_offset, limit=song_count
+            )
+            for raw in raw_tracks:
+                if not self._include_unavailable and raw.get("unavailable"):
+                    continue
+                tracks.append(self._to_track(raw))
+
+        artists: list[Artist] = []
+        if artist_count > 0:
+            raw_artists = await self._api.search(
+                query, type_="artist", page=artist_offset, limit=artist_count
+            )
+            seen_artists: set[str] = set()
+            for raw in raw_artists:
+                artist = self._artist_from_search(raw)
+                if artist is None or artist.name.casefold().strip() in seen_artists:
+                    continue
+                seen_artists.add(artist.name.casefold().strip())
+                artists.append(artist)
+
+        albums: list[Album] = []
+        if album_count > 0:
+            raw_albums = await self._api.search(
+                query, type_="album", page=album_offset, limit=album_count
+            )
+            seen_albums: set[str] = set()
+            for raw in raw_albums:
+                album_id = raw.get("id")
+                if not isinstance(album_id, (str, int)) or str(album_id) in seen_albums:
+                    continue
+                seen_albums.add(str(album_id))
+                albums.append(self._album_from_search(raw))
+
+        return SearchResult(
+            tracks=tracks[:song_count],
             artists=artists[:artist_count],
             albums=albums[:album_count],
         )

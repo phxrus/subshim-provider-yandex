@@ -90,6 +90,94 @@ async def test_search_tracks_limit_slice() -> None:
 
 
 @pytest.mark.asyncio
+async def test_search_track_type_forwards_page_and_limit() -> None:
+    captured: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(
+            (request.url.params.get("type", ""), request.url.params.get("page", ""))
+        )
+        return httpx.Response(
+            200,
+            json={"result": {"tracks": {"items": [TRACK1], "total": 1}}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        items = await api.search("Queen", type_="track", page=3, limit=5)
+    finally:
+        await api.close()
+
+    assert captured == [("track", "3")]
+    assert items == [TRACK1]
+
+
+@pytest.mark.asyncio
+async def test_search_artist_and_album_types_return_sections() -> None:
+    ARTIST = {"id": "a1", "name": "Artist One"}
+    ALBUM = {"id": "al1", "title": "Album One", "year": 2020}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        type_ = request.url.params.get("type", "")
+        section = {"track": "tracks", "artist": "artists", "album": "albums"}[type_]
+        return httpx.Response(
+            200,
+            json={"result": {section: {"items": [{"id": "x", "name": type_}]}}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        artists = await api.search("Q", type_="artist", page=1, limit=10)
+        albums = await api.search("Q", type_="album", page=2, limit=10)
+    finally:
+        await api.close()
+
+    assert artists == [{"id": "x", "name": "artist"}]
+    assert albums == [{"id": "x", "name": "album"}]
+
+
+@pytest.mark.asyncio
+async def test_search_non_dict_result_returns_empty() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": []}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.search("Q", type_="track") == []
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_search_limit_slices_items() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"result": {"tracks": {"items": [TRACK1, TRACK2]}}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        items = await api.search("Q", type_="track", page=0, limit=1)
+    finally:
+        await api.close()
+
+    assert len(items) == 1
+    assert items[0]["id"] == "1"
+
+
+@pytest.mark.asyncio
 async def test_get_track_returns_dict() -> None:
     transport = _make_transport({"result": [TRACK1]})
     api = YandexAPI("token", client=httpx.AsyncClient(transport=transport))
