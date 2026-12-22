@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### Added
 - `SEARCH_OFFSETS` capability declared and `MusicProvider.search_page` implemented: Yandex `/search` supports `type` + `page` + `limit`, so tracks/artists/albums are paged independently via three type-specific calls (`type=track`, `type=artist`, `type=album`) each mapping its offset to `page`. Negative offsets are normalized to 0; `count<=0` yields an empty section.
 - `YandexAPI.search(query, *, type_, page, limit)` — type-specific `/search` forwarding `text`, `type`, `page`, `limit`, `nocorrect` and returning `result.<type>s.items` (sliced to `limit`).
