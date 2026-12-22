@@ -156,6 +156,122 @@ async def test_search_all_unique_artists_albums() -> None:
 
 
 @pytest.mark.asyncio
+async def test_search_page_offsets_forward_to_type_search() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(
+            f"{request.url.params.get('type')}:p{request.url.params.get('page')}"
+            f":l{request.url.params.get('limit')}"
+        )
+        return httpx.Response(
+            200,
+            json={"result": {"tracks": {"items": RAW_TRACKS[:1]}, "total": 1}},
+            request=request,
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = YandexProvider(
+        {"token": "t", "extra": {"include_unavailable": False}}, api_client=client
+    )
+    provider._api = __import__(
+        "subshim_provider_yandex.api", fromlist=["YandexAPI"]
+    ).YandexAPI("t", client=client)
+
+    try:
+        result = await provider.search_page(
+            "Queen",
+            song_count=5,
+            song_offset=10,
+            artist_count=10,
+            artist_offset=0,
+            album_count=10,
+            album_offset=0,
+        )
+    finally:
+        await provider.close()
+
+    track_ids = {t.id for t in result.tracks}
+    assert track_ids == {"yandex:1"}  # track 2 unavailable filtered
+    assert "track:p10:l5" in captured
+
+
+@pytest.mark.asyncio
+async def test_search_page_artist_and_album_types() -> None:
+    ARTISTS = [
+        {"id": "11", "name": "Artist One"},
+        {"id": "12", "name": "Artist Two"},
+    ]
+    ALBUMS = [
+        {"id": "al1", "title": "Album One", "year": 2020},
+        {"id": "al2", "title": "Album Two", "year": 2021},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        type_ = request.url.params.get("type", "")
+        section = {"track": "tracks", "artist": "artists", "album": "albums"}[type_]
+        items = {"track": [], "artist": ARTISTS, "album": ALBUMS}[type_]
+        return httpx.Response(
+            200,
+            json={"result": {section: {"items": items}}},
+            request=request,
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = YandexProvider(
+        {"token": "t", "extra": {"include_unavailable": False}}, api_client=client
+    )
+    provider._api = __import__(
+        "subshim_provider_yandex.api", fromlist=["YandexAPI"]
+    ).YandexAPI("t", client=client)
+
+    try:
+        result = await provider.search_page(
+            "Q",
+            song_count=0,
+            artist_count=2,
+            artist_offset=1,
+            album_count=2,
+            album_offset=0,
+        )
+    finally:
+        await provider.close()
+
+    artist_names = {a.name for a in result.artists}
+    assert artist_names == {"Artist One", "Artist Two"}
+    album_ids = {a.id for a in result.albums}
+    assert album_ids == {"yandex:al1", "yandex:al2"}
+
+
+@pytest.mark.asyncio
+async def test_search_page_negative_offset_normalized() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"result": {"tracks": {"items": RAW_TRACKS[:1]}, "total": 1}},
+            request=request,
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = YandexProvider(
+        {"token": "t", "extra": {"include_unavailable": False}}, api_client=client
+    )
+    provider._api = __import__(
+        "subshim_provider_yandex.api", fromlist=["YandexAPI"]
+    ).YandexAPI("t", client=client)
+
+    try:
+        result = await provider.search_page(
+            "Q", song_count=5, song_offset=-3, artist_count=0, album_count=0
+        )
+    finally:
+        await provider.close()
+
+    assert len(result.tracks) == 1
+    assert result.tracks[0].id == "yandex:1"
+
+
+@pytest.mark.asyncio
 async def test_get_track_none_on_empty() -> None:
     transport = _make_transport({"result": []})
     client = httpx.AsyncClient(transport=transport)

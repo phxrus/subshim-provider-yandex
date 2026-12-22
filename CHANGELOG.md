@@ -4,6 +4,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- `SEARCH_OFFSETS` capability declared and `MusicProvider.search_page` implemented: Yandex `/search` supports `type` + `page` + `limit`, so tracks/artists/albums are paged independently via three type-specific calls (`type=track`, `type=artist`, `type=album`) each mapping its offset to `page`. Negative offsets are normalized to 0; `count<=0` yields an empty section.
+- `YandexAPI.search(query, *, type_, page, limit)` — type-specific `/search` forwarding `text`, `type`, `page`, `limit`, `nocorrect` and returning `result.<type>s.items` (sliced to `limit`).
+
+### Changed
+- Minimum `subshim` dependency bumped to `>=1.0.2` (required for `ProviderFeature.SEARCH_OFFSETS` / `search_page`); `pyproject.toml` and `manifest.json` updated.
+
+### Not implemented
+- `ALBUM_LIST_BY_YEAR` / `get_album_list_by_year` skipped: Yandex Music has no ordered album-list endpoint with `byYear` year filtering (`fromYear`/`toYear`), so the capability is not declared.
+
+
 ## [0.4.1] - 2026-12-21
 
 ### Fixed

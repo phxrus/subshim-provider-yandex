@@ -104,6 +104,42 @@ class YandexAPI:
             return []
         return items[:limit]
 
+    async def search(
+        self,
+        query: str,
+        *,
+        type_: str = "track",
+        page: int = 0,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Search for one type (track/artist/album) with pagination.
+
+        Yandex /search accepts ``type``, ``page`` and ``limit``; ``result.<type>s.items``
+        contains the found objects of that type. Returns raw dicts sliced to
+        ``limit``. Empty/unknown type or non-dict result -> [].
+        """
+        data = await self._request(
+            "/search",
+            params={
+                "text": query,
+                "type": type_,
+                "page": page,
+                "limit": limit,
+                "nocorrect": "true",
+            },
+        )
+        result = data.get("result")
+        if not isinstance(result, dict):
+            return []
+        section_key = f"{type_}s"
+        section = result.get(section_key)
+        if not isinstance(section, dict):
+            return []
+        items = section.get("items", [])
+        if not isinstance(items, list):
+            return []
+        return items[:limit]
+
     async def get_track(self, track_id: str) -> dict[str, Any] | None:
         """Получить трек по ID. result — список (один элемент), None если пусто/404."""
         try:
