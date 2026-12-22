@@ -112,11 +112,11 @@ class YandexAPI:
         page: int = 0,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
-        """Поиск по конкретному типу (track/artist/album) со страницей.
+        """Search for one type (track/artist/album) with pagination.
 
-        Yandex /search принимает ``type``, ``page`` и ``limit``; ``result.<type>s.items``
-        содержит найденные объекты того типа. Возвращает сырые dict, резаные по
-        ``limit``. Пустой/неизвестный тип или несловарный result -> [].
+        Yandex /search accepts ``type``, ``page`` and ``limit``; ``result.<type>s.items``
+        contains the found objects of that type. Returns raw dicts sliced to
+        ``limit``. Empty/unknown type or non-dict result -> [].
         """
         data = await self._request(
             "/search",

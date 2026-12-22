@@ -415,7 +415,7 @@ class YandexProvider(MusicProvider):
         )
 
     def _artist_from_search(self, raw: dict[str, Any]) -> Artist | None:
-        """ПреобразоватьArtist из /search type=artist в Artist (None если нет id/name)."""
+        """Convert an artist from /search type=artist to Artist (None if no id/name)."""
         artist_id = self._artist_id(raw)
         name = raw.get("name")
         if not name or artist_id is None:
@@ -431,7 +431,7 @@ class YandexProvider(MusicProvider):
         )
 
     def _album_from_search(self, raw: dict[str, Any]) -> Album:
-        """Преобразовать Album из /search type=album."""
+        """Convert an album from /search type=album to Album."""
         artists = raw.get("artists", [])
         artist_name = ", ".join(
             a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")
@@ -554,15 +554,15 @@ class YandexProvider(MusicProvider):
         album_count: int = 10,
         album_offset: int = 0,
     ) -> Any:
-        """Поиск с постраничными оффсетами для каждого типа (Yandex /search).
+        """Paginated search with a per-type offset (Yandex /search).
 
-        Yandex /search поддерживает ``type`` + ``page`` + ``limit``, поэтому
-        каждый тип запрашивается отдельно со своим оффсетом и лимитом. Отрицательные
-        оффсеты и лимиты<=0 нормализуются в 0/пустой результат.
+        Yandex /search supports ``type`` + ``page`` + ``limit``, so each type
+        is requested separately with its own offset and limit. Negative offsets
+        and limits<=0 are normalized to 0 / an empty result.
         """
         from subshim.core.provider import SearchResult
 
-        # Нормализуем оффсеты: Yandex page>=0; отрицательные -> 0.
+        # Normalize offsets: Yandex page>=0; negative -> 0.
         song_offset = max(song_offset, 0)
         artist_offset = max(artist_offset, 0)
         album_offset = max(album_offset, 0)
