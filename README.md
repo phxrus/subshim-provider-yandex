@@ -76,6 +76,11 @@ Yandex-specific: lyrics for plus-only tracks (and 404/empty responses) return `N
   `yandex:track:ID` → similar tracks, `yandex:album:ID` → similar to first
   album track, `yandex:artist:ID` → artist's own tracks, returning `list[Track]`.
 
+- **Artist-radio limitation**: `/albums/{id}/similar` and `/rotor/similar_artists`
+  return 404, so real artist radio is unavailable through those endpoints;
+  `get_similar_songs` for `yandex:artist:ID` returns only the artist's own
+  tracks (own tracks; no real artist radio).
+
 ## Configuration
 
 The provider reads config from the subshim provider config dict:

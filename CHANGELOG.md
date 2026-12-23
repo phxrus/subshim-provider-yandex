@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `get_similar_tracks(track_id)` — `/tracks/{id}/similar` → `result.similarTracks`; 404 returns an empty list.
 - `get_artist_tracks(artist_id, page, page_size)` — `/artists/{id}/tracks` → `result.tracks`; 404 returns an empty list.
 - `get_similar_songs(item_id, count)` — provider-level similar-tracks lookup for `yandex:track:ID` (similar tracks), `yandex:album:ID` (similar to first album track), and `yandex:artist:ID` (artist's own tracks); returns `list[Track]`.
+- **Artist-radio limitation**: `/albums/{id}/similar` and `/rotor/similar_artists` return 404, so real artist radio is unavailable through those endpoints; `get_similar_songs` for `yandex:artist:ID` returns only the artist's own tracks (own tracks; no real artist radio).
 - `Track.artist_id` / `Track.album_id` — populated from raw track data (no provider prefix) so Subsonic responses include artist/album IDs.
 
 ### Changed
