@@ -17,18 +17,50 @@ Declared in `YandexProvider.capabilities`:
 
 | Capability | What it does |
 |---|---|
-| `search` | Search Yandex Music tracks by query. |
-| `get_track` | Get a single track by Yandex ID. |
+| `search` | Search Yandex Music tracks by query (real `result.<type>s.results` and legacy `result.<type>s.items` shapes; empty text is safe). |
+| `get_track` | Get a single track by Yandex ID, including codec/bitrate/size metadata for Subsonic. |
 | `get_album` | Get an album with its tracks by Yandex ID (`/albums/{id}/with-tracks`). |
-| `get_artist` | Get an artist by Yandex ID. |
-| `stream` | Open a direct audio stream for a track. |
-| `cover_art` | Fetch album cover art bytes. |
+| `get_artist` | Get an artist by numeric Yandex ID via `/artists/{id}` and `/artists/{id}/direct-albums` (with `counts`), or by legacy name lookup. |
+| `stream` | Open a quality-aware audio stream for a track (XML `downloadInfoUrl` direct-link resolution, AES-CTR FLAC decryption, preview-only rejection). |
+| `cover_art` | Fetch cover art bytes; strips `yandex:`/`cover:` prefixes, expands `%%` cover URIs, returns `None` (Subsonic 404) when absent. |
 | `library_tracks` | List all library artists/albums (getIndexes-style). |
 | `playlists` | List user playlists and fetch a single playlist with tracks. |
 | `starred` | List user's liked tracks and add/remove a single track (star/unstar). |
 | `lyrics` | Get track lyrics (`get_lyrics`): plain text or synced lines with start offsets. |
 
 Yandex-specific: lyrics for plus-only tracks (and 404/empty responses) return `None`; synced lyrics come with timed lines.
+
+## Real Yandex API compatibility
+
+- **Search**: real `/search` responses use `result.<type>s.results`; legacy/mock
+  responses use `result.<type>s.items`. Both are accepted. Empty text returns
+  `result: "text-is-empty"` (a string), which yields an empty result instead of
+  an error.
+- **Streams**: `/tracks/{id}/download-info` entries may contain only
+  `downloadInfoUrl` (no `directLink`). The provider fetches that XML and builds
+  `https://{host}/get-mp3/{s}/{ts}{path}?trackId={id}`. Entries that already
+  have `directLink` (legacy/mock shapes) and encrypted FLAC handling keep
+  working. Single-object and list `result` shapes are both accepted.
+- **Track metadata for Subsonic**: the track API omits codec/bitrate and often
+  reports `fileSize: 0`. `Track.codec`, `Track.bitrate` and `Track.file_size`
+  are filled from API fields when present, otherwise with defaults (`mp3`,
+  320 kbps, and a duration-based size estimate; FLAC/AAC get their own default
+  bitrates). Subsonic clients therefore receive non-empty `contentType`,
+  `suffix` and `bitRate`.
+- **Covers**: `coverUri` values like `avatars.yandex.net/get-music-content/.../%%`
+  have `%%` expanded to the requested size and get an `https://` scheme/host.
+  Artist `cover` objects from `/search` (`{"type", "uri", "prefix"}`) use their
+  `uri`; `get_cover` strips `yandex:` and `cover:` prefixes from incoming ids
+  (`yandex:cover:<uri>`) and returns `None` on 404/400/empty id.
+- **Artists**: `albumCount` is `counts.directAlbums + counts.alsoAlbums` and
+  `trackCount` is `counts.tracks`. `get_artist` loads the artist from
+  `/artists/{id}` (`result.artist`) and direct albums from
+  `/artists/{id}/direct-albums?page=&page-size=` (`result.albums`); a numeric
+  404 returns `None` without trying `/albums`.
+- **Errors and retries**: API errors log the request method/path/params with
+  token-like values masked (never the OAuth token). HTTP 429 and 5xx responses
+  are retried up to 3 times with exponential backoff (0.5 s base, 30 s cap,
+  `Retry-After` honored).
 
 ## Configuration
 
@@ -64,6 +96,19 @@ download-info (reference `encraw` shape) with a zero 16-byte counter, or a
 base64 `encryption.key`/`encryption.iv` pair when present. Decryption runs
 chunk-by-chunk on the streamed download; an invalid key or IV raises
 `ValueError`.
+
+### Preview-only streams
+
+A limited Yandex account (no full access/Plus) can return a single `mp3`
+download-info entry with `bitrate: null` and `preview: false`, or redirect the
+stream URL to a `preview` file. The provider detects this from the
+download-info entry (`preview: true` or the limited-account shape) and from the
+final stream URL/redirect, logs a warning, and raises `PreviewStreamError`
+(a `ValueError` subclass carrying Subsonic error code `0` and an explicit
+"Preview-only stream ... Yandex Music Plus subscription or full access
+required" message) instead of silently serving a 30-second preview as the full
+track. A mixed download-info list with at least one full entry still streams
+the full entry.
 
 Example config:
 
@@ -124,6 +169,9 @@ cd subshim-provider-yandex
 uv sync --all-extras
 uv run pytest -q
 ```
+
+CI runs the lint/format/mypy/unit/conformance gates on both Ubuntu and Windows
+(`windows-latest`); the test suite uses mocked HTTP payloads only.
 
 Or, with plain venv + pip:
 

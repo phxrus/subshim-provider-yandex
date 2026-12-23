@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import logging
 import os
 import re
 from collections.abc import AsyncIterator
@@ -25,16 +26,21 @@ from subshim.core.models import (
 )
 from subshim.core.provider import MusicProvider, ProviderFeature
 from subshim.core.quality import quality_rank
-from .api import YandexAPI
+from .api import YandexAPI, YandexAPIError
 
-__all__ = ["YandexProvider"]
+__all__ = ["PreviewStreamError", "YandexProvider"]
 
 DEFAULT_QUALITY = "MP3_320"
+logger = logging.getLogger(__name__)
 
 # Лимит артистов для getIndexes (одна страница search_tracks).
 _ALL_ARTISTS_LIMIT = 10_000
 # Глубина поиска для резолва одного артиста по имени.
 _ARTIST_LOOKUP_LIMIT = 50
+# Page size used when loading an artist's direct albums.
+_ARTIST_ALBUMS_PAGE_SIZE = 100
+_DEFAULT_TRACK_CODEC = "mp3"
+_DEFAULT_TRACK_BITRATE_KBPS = 320
 
 # Preferred codec order for equal-bitrate ties. The bitrate target wins; the
 # codec order only breaks a tie (AAC over MP3 for LOW/MEDIUM, MP3 for HIGH).
@@ -56,6 +62,24 @@ _MP3_FIRST_CODECS: tuple[str, ...] = (
 )
 _LOSSLESS_CODECS: tuple[str, ...] = ("flac", "flac-mp4")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+class PreviewStreamError(ValueError):
+    """Raised when Yandex only serves a short preview for a track.
+
+    A limited account without full access/Plus receives a single preview
+    download-info entry. The provider refuses to silently serve it as a full
+    track; the message is also exposed to the Subsonic error envelope.
+    """
+
+    code = 0
+
+    def __init__(self, track_id: str) -> None:
+        self.message = (
+            f"Preview-only stream for track {track_id}: "
+            "Yandex Music Plus subscription or full access required"
+        )
+        super().__init__(self.message)
 
 
 @dataclass(frozen=True)
@@ -87,10 +111,65 @@ def _is_lossless_codec(codec: str) -> bool:
 
 def _bitrate_kbps(info: dict[str, Any]) -> int:
     """Bitrate from a download-info entry (0 when missing/invalid)."""
-    raw = info.get("bitrateInKbps", 0)
-    if isinstance(raw, bool) or not isinstance(raw, int | float):
-        return 0
-    return max(0, int(raw))
+    for key in ("bitrateInKbps", "bitrate", "bitRate"):
+        raw = info.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, int | float):
+            continue
+        return max(0, int(raw))
+    return 0
+
+
+def _positive_int(value: Any) -> int | None:
+    """Return a positive int from an API number/numeric string, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text.isdigit():
+            return None
+        number = int(text)
+    elif isinstance(value, int | float):
+        if isinstance(value, float) and not value.is_integer():
+            return None
+        number = int(value)
+    else:
+        return None
+    return number if number > 0 else None
+
+
+def _non_negative_int(value: Any) -> int | None:
+    """Return a non-negative int from an API number, else None."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if isinstance(value, float) and not value.is_integer():
+        return None
+    number = int(value)
+    return number if number >= 0 else None
+
+
+def _default_bitrate_for_codec(codec: str) -> int:
+    """Sensible fallback bitrate when the track API omits it."""
+    if _is_lossless_codec(codec):
+        return 1411
+    if codec in ("aac", "aac-mp4", "he-aac", "he-aac-mp4"):
+        return 192
+    return _DEFAULT_TRACK_BITRATE_KBPS
+
+
+def _is_preview_info(info: dict[str, Any]) -> bool:
+    """True when a download-info entry is flagged as preview-only."""
+    return info.get("preview") is True
+
+
+def _is_preview_response(response: httpx.Response) -> bool:
+    """True when the final stream URL (or redirect) points at a preview."""
+    urls = [str(response.url)]
+    urls.extend(str(item.headers.get("location", "")) for item in response.history)
+    for url in urls:
+        lowered = url.lower()
+        if "/preview" in lowered or "preview.mp3" in lowered:
+            return True
+    return False
 
 
 def _content_type_for_codec(codec: str) -> str:
@@ -344,57 +423,123 @@ class YandexProvider(MusicProvider):
     def _first_artist(self, raw: dict[str, Any]) -> Artist | None:
         """Первый артист трека как Artist с реальным Yandex ID (None если нет)."""
         artists_raw = raw.get("artists", [])
-        if not artists_raw:
+        if not isinstance(artists_raw, list) or not artists_raw:
             return None
         first = artists_raw[0]
         if not isinstance(first, dict):
             return None
-        name = first.get("name")
-        artist_id = self._artist_id(first)
-        if not name or artist_id is None:
+        return self._artist_from_raw(first)
+
+    @staticmethod
+    def _cover_uri_from_raw(raw: dict[str, Any]) -> str | None:
+        """Extract a Yandex cover uri from string/dict cover fields."""
+        if not isinstance(raw, dict):
             return None
+        for key in ("coverUri", "cover"):
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+            if isinstance(value, dict):
+                uri = value.get("uri")
+                if isinstance(uri, str) and uri.strip():
+                    return uri.strip()
+                items = value.get("itemsUri")
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, str) and item.strip():
+                            return item.strip()
+        for key in ("opImage", "ogImage"):
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    def _cover_ref(self, uri: str | None) -> str | None:
+        """Build the internal ``yandex:cover:<uri>`` reference."""
+        if not uri:
+            return None
+        return f"{self.id}:cover:{uri}"
+
+    @staticmethod
+    def _artist_counts(raw: dict[str, Any]) -> tuple[int, int]:
+        """Return ``(album_count, track_count)`` from artist ``counts``.
+
+        ``album_count`` is ``directAlbums + alsoAlbums`` and ``track_count`` is
+        ``tracks`` (the same fields the Yandex API exposes for the artist).
+        """
+        counts = raw.get("counts")
+        if not isinstance(counts, dict):
+            return 0, 0
+        direct = _non_negative_int(counts.get("directAlbums")) or 0
+        also = _non_negative_int(counts.get("alsoAlbums")) or 0
+        tracks = _non_negative_int(counts.get("tracks")) or 0
+        return direct + also, tracks
+
+    def _artist_from_raw(self, raw: dict[str, Any]) -> Artist | None:
+        """Convert a raw Yandex artist dict to :class:`Artist`.
+
+        Cover may be a real API dict (``{"type", "uri", "prefix"}``) or a
+        legacy ``coverUri`` string; counts fill albumCount/trackCount.
+        """
+        artist_id = self._artist_id(raw)
+        name = raw.get("name")
+        if not isinstance(name, str) or not name or artist_id is None:
+            return None
+        album_count, track_count = self._artist_counts(raw)
+        genres_raw = raw.get("genres")
+        genres = (
+            [g for g in genres_raw if isinstance(g, str) and g]
+            if isinstance(genres_raw, list)
+            else []
+        )
         return Artist(
             id=f"{self.id}:{artist_id}",
             provider=self.id,
             name=name,
-            cover_url=None,
-            album_count=0,
-            track_count=0,
+            genres=genres or None,
+            cover_url=self._cover_ref(self._cover_uri_from_raw(raw)),
+            album_count=album_count,
+            track_count=track_count,
         )
 
-    def _lookup_artist(self, raw: dict[str, Any], artist_id: str) -> Artist | None:
-        """Найти в ответе API артиста с заданным ID."""
-        album = raw.get("album")
-        album_artists = album.get("artists", []) if isinstance(album, dict) else []
-        for artists_raw in (raw.get("artists", []), album_artists):
-            for item in artists_raw:
-                if not isinstance(item, dict) or self._artist_id(item) != artist_id:
-                    continue
-                name = item.get("name")
-                if not name:
-                    continue
-                return Artist(
-                    id=f"{self.id}:{artist_id}",
-                    provider=self.id,
-                    name=name,
-                    cover_url=None,
-                    album_count=0,
-                    track_count=0,
-                )
-        return None
-
     def _to_track(self, raw: dict[str, Any]) -> Track:
-        """Преобразовать сырый ответ API в Track."""
+        """Convert a raw API track dict to :class:`Track` with stream metadata.
+
+        The track API omits codec/bitrate and often reports ``fileSize: 0``;
+        fill sensible defaults (mp3/320 kbps, estimated size from duration) so
+        Subsonic ``contentType``/``suffix``/``bitRate`` are never null.
+        """
         artists = raw.get("artists", [])
-        artist_name = ", ".join(a.get("name", "") for a in artists if a)
-        album_artist = artists[0].get("name") if artists else None
+        if not isinstance(artists, list):
+            artists = []
+        artist_name = ", ".join(
+            a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")
+        )
+        album_artist = (
+            artists[0].get("name") if artists and isinstance(artists[0], dict) else None
+        )
 
         albums = raw.get("albums", [])
-        album = albums[0] if albums else {}
-        album_title = album.get("title") if isinstance(album, dict) else None
-        cover_uri = album.get("coverUri") if isinstance(album, dict) else None
+        if not isinstance(albums, list):
+            albums = []
+        album = albums[0] if albums and isinstance(albums[0], dict) else {}
+        album_title = album.get("title")
+        cover_uri = self._cover_uri_from_raw(album) or self._cover_uri_from_raw(raw)
 
-        cover_url = f"yandex:cover:{cover_uri}" if cover_uri else None
+        cover_url = self._cover_ref(cover_uri)
+        duration_ms = _positive_int(raw.get("durationMs"))
+        duration_seconds = duration_ms // 1000 if duration_ms is not None else None
+
+        codec = _normalize_codec(raw.get("codec")) or _DEFAULT_TRACK_CODEC
+        bitrate = (
+            _positive_int(raw.get("bitrateInKbps"))
+            or _positive_int(raw.get("bitrate"))
+            or _positive_int(raw.get("bitRate"))
+            or _default_bitrate_for_codec(codec)
+        )
+        file_size = _positive_int(raw.get("fileSize")) or _positive_int(raw.get("size"))
+        if file_size is None and duration_ms is not None:
+            file_size = duration_ms * bitrate // 8
 
         return Track(
             id=f"yandex:{raw.get('id', '')}",
@@ -403,42 +548,32 @@ class YandexProvider(MusicProvider):
             artist=artist_name,
             album=album_title,
             album_artist=album_artist,
-            duration_seconds=(
-                raw.get("durationMs", 0) // 1000 if raw.get("durationMs") else None
-            ),
+            duration_seconds=duration_seconds,
             track_number=raw.get("trackPosition"),
-            year=album.get("year") if isinstance(album, dict) else None,
-            genre=album.get("genre") if isinstance(album, dict) else None,
+            year=album.get("year"),
+            genre=album.get("genre"),
             cover_url=cover_url,
             explicit=raw.get("explicit"),
+            codec=codec,
+            bitrate=bitrate,
+            file_size=file_size,
             local_path="",
         )
 
     def _artist_from_search(self, raw: dict[str, Any]) -> Artist | None:
         """Convert an artist from /search type=artist to Artist (None if no id/name)."""
-        artist_id = self._artist_id(raw)
-        name = raw.get("name")
-        if not name or artist_id is None:
-            return None
-        cover_uri = raw.get("cover") or raw.get("coverUri")
-        return Artist(
-            id=f"{self.id}:{artist_id}",
-            provider=self.id,
-            name=name,
-            cover_url=f"yandex:cover:{cover_uri}" if cover_uri else None,
-            album_count=0,
-            track_count=0,
-        )
+        return self._artist_from_raw(raw)
 
     def _album_from_search(self, raw: dict[str, Any]) -> Album:
         """Convert an album from /search type=album to Album."""
         artists = raw.get("artists", [])
+        if not isinstance(artists, list):
+            artists = []
         artist_name = ", ".join(
             a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")
         )
         first = artists[0] if artists and isinstance(artists[0], dict) else None
         artist_id = self._artist_id(first) if first is not None else None
-        cover_uri = raw.get("coverUri")
         album_id = raw.get("id")
         return Album(
             id=f"{self.id}:{album_id}"
@@ -446,10 +581,12 @@ class YandexProvider(MusicProvider):
             else f"{self.id}:{raw.get('title', '')}",
             provider=self.id,
             title=raw.get("title", ""),
-            artist=artist_name,
+            artist=artist_name or None,
+            artist_id=f"{self.id}:{artist_id}" if artist_id else None,
             year=raw.get("year"),
-            cover_url=f"yandex:cover:{cover_uri}" if cover_uri else None,
-            track_count=raw.get("trackCount") or 0,
+            genre=raw.get("genre"),
+            cover_url=self._cover_ref(self._cover_uri_from_raw(raw)),
+            track_count=_non_negative_int(raw.get("trackCount")) or 0,
             duration_seconds=0,
             tracks=[],
         )
@@ -655,13 +792,14 @@ class YandexProvider(MusicProvider):
     def _to_album(self, raw: dict[str, Any]) -> Album:
         """Преобразовать сырой ответ /albums/{id}/with-tracks в Album."""
         artists = raw.get("artists", [])
+        if not isinstance(artists, list):
+            artists = []
         artist_name = ", ".join(
             a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")
         )
         first = artists[0] if artists and isinstance(artists[0], dict) else None
         artist_id = self._artist_id(first) if first is not None else None
-        cover_uri = raw.get("coverUri")
-        cover_url = f"yandex:cover:{cover_uri}" if cover_uri else None
+        cover_url = self._cover_ref(self._cover_uri_from_raw(raw))
         album_title = raw.get("title", "")
 
         tracks: list[Track] = []
@@ -717,25 +855,39 @@ class YandexProvider(MusicProvider):
         return self._to_album(raw)
 
     async def get_artist(self, artist_id: str) -> Artist | None:
-        """Исполнитель по Yandex ID (или по имени — легаси-формат).
+        """Get an artist by numeric Yandex ID (or by legacy name format).
 
-        Отдельного ``/artists/{id}`` в ``YandexAPI`` нет и в этом PR не
-        добавляется, поэтому резолвим через уже существующий ``search_tracks``:
-        числовой ID ищем в ``artists`` трендовой выдачи, имя — как поисковый
-        запрос с фильтром по нормализованному имени. Это делает артистов из
-        :meth:`get_all_artists` открываемыми из getIndexes.
-
-        Пустой или невалидный ID, а также отсутствие совпадений → None.
+        Numeric IDs use ``/artists/{id}`` (``result.artist``) for metadata and
+        counts, plus ``/artists/{id}/direct-albums?page=&page-size=`` for the
+        album list. A 404 returns None and no ``/albums`` fallback is tried.
+        Legacy non-numeric names keep resolving through ``search_tracks``.
         """
         raw_id = artist_id.removeprefix(f"{self.id}:")
         if not raw_id:
             return None
 
         if raw_id.isdigit():
-            found = await self._find_by_numeric_id(raw_id)
-            if found is not None:
-                return found
-            return None
+            raw_artist = await self._api.get_artist(raw_id)
+            if raw_artist is None:
+                return None
+            artist = self._artist_from_raw(raw_artist)
+            if artist is None:
+                return None
+            raw_albums = await self._api.get_artist_direct_albums(
+                raw_id, page=0, page_size=_ARTIST_ALBUMS_PAGE_SIZE
+            )
+            albums: list[Album] = []
+            seen: set[str] = set()
+            for raw_album in raw_albums:
+                album_id = raw_album.get("id")
+                if album_id is None:
+                    continue
+                key = str(album_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                albums.append(self._album_from_search(raw_album))
+            return artist.model_copy(update={"albums": albums})
 
         raw_items = await self._api.search_tracks(
             raw_id, page=0, limit=_ARTIST_LOOKUP_LIMIT
@@ -746,17 +898,6 @@ class YandexProvider(MusicProvider):
                 continue
             artist = self._first_artist(raw)
             if artist is not None and artist.name.casefold().strip() == wanted:
-                return artist
-        return None
-
-    async def _find_by_numeric_id(self, artist_id: str) -> Artist | None:
-        """Найти артиста по числовому ID через ту же трендовую выдачу."""
-        raw_items = await self._api.search_tracks("", page=0, limit=_ALL_ARTISTS_LIMIT)
-        for raw in raw_items:
-            if not self._include_unavailable and raw.get("unavailable"):
-                continue
-            artist = self._lookup_artist(raw, artist_id)
-            if artist is not None:
                 return artist
         return None
 
@@ -780,15 +921,26 @@ class YandexProvider(MusicProvider):
         LOSSLESS -> flac (fallback: лучший mp3), HIGH -> ~320 kbps,
         MEDIUM -> ~192 kbps, LOW -> ~96 kbps; None/UNKNOWN используют
         настроенное ``extra.quality``. Для lossy выбирается лучший вариант не
-        выше целевого битрейта, при его отсутствии — ближайший доступный.
+         выше целевого битрейта, при его отсутствии — ближайший доступный.
         Зашифрованный поток расшифровывается AES-CTR (zero IV, hex key).
         """
-        download_infos = await self._api.get_download_info(track_id)
+        raw_id = track_id.removeprefix(f"{self.id}:")
+        if not raw_id:
+            raise ValueError(f"No download info for track: {track_id}")
+        download_infos = await self._api.get_download_info(raw_id)
         if not download_infos:
             raise ValueError(f"No download info for track: {track_id}")
+        playable = [info for info in download_infos if not _is_preview_info(info)]
+        if not playable:
+            logger.warning(
+                "Yandex stream for track %s is preview-only "
+                "(limited account or missing Plus subscription)",
+                track_id,
+            )
+            raise PreviewStreamError(track_id)
 
         preference = _preference_for_quality(quality, self._quality)
-        chosen = _select_download_info(download_infos, preference)
+        chosen = _select_download_info(playable, preference)
         if chosen is None:
             raise ValueError(f"No download info for track: {track_id}")
 
@@ -810,6 +962,14 @@ class YandexProvider(MusicProvider):
             raise ValueError(
                 f"Direct link fetch failed {response.status_code} for track: {track_id}"
             )
+        if _is_preview_response(response):
+            await response.aclose()
+            logger.warning(
+                "Yandex redirected track %s to a preview-only stream "
+                "(limited account or missing Plus subscription)",
+                track_id,
+            )
+            raise PreviewStreamError(track_id)
 
         content_length_raw = response.headers.get("content-length")
         try:
@@ -842,11 +1002,8 @@ class YandexProvider(MusicProvider):
     @staticmethod
     def _playlist_cover_url(raw: dict[str, Any]) -> str | None:
         """Обложка плейлиста: legacy ``coverUri`` или Yandex ``cover.uri``."""
-        cover_uri = raw.get("coverUri")
-        if not isinstance(cover_uri, str) or not cover_uri:
-            cover = raw.get("cover")
-            cover_uri = cover.get("uri") if isinstance(cover, dict) else None
-        if isinstance(cover_uri, str) and cover_uri:
+        cover_uri = YandexProvider._cover_uri_from_raw(raw)
+        if cover_uri:
             return f"yandex:cover:{cover_uri}"
         return None
 
@@ -1111,12 +1268,30 @@ class YandexProvider(MusicProvider):
             return
         await self._api.unstar_tracks(uid, [raw_id])
 
-    async def get_cover(self, cover_id: str) -> bytes:
-        """Получить обложку альбома.
+    async def get_cover(self, cover_id: str) -> bytes | None:
+        """Fetch cover art bytes for a cover id.
 
-        cover_id — album coverUri (например "av/..."). Пробрасывает исключение API.
+        Clients receive ids like ``yandex:cover:<uri>``; the provider and
+        ``cover:`` prefixes are stripped before asking the Yandex API. Returns
+        None when the cover is absent (404/400/empty id) per the core contract,
+        so the Subsonic layer answers with the usual artwork-not-found error.
         """
-        return await self._api.get_cover(cover_id)
+        raw_id = cover_id.strip()
+        while True:
+            if raw_id.startswith(f"{self.id}:"):
+                raw_id = raw_id[len(self.id) + 1 :].strip()
+            elif raw_id.startswith("cover:"):
+                raw_id = raw_id[len("cover:") :].strip()
+            else:
+                break
+        if not raw_id:
+            return None
+        try:
+            return await self._api.get_cover(raw_id)
+        except YandexAPIError as exc:
+            if exc.code in (400, 404):
+                return None
+            raise
 
     async def get_lyrics(self, track_id: str) -> Lyrics | None:
         """Получить текст песни по ID трека.

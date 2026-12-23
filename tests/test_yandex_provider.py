@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -14,6 +15,7 @@ from subshim.core.models import Lyrics, LyricsLine, Quality
 from subshim.core.provider import MusicProvider
 from subshim_provider_yandex.api import YandexAPI, YandexAPIError
 from subshim_provider_yandex.provider import (
+    PreviewStreamError,
     ProviderFeature,
     YandexProvider,
 )
@@ -583,9 +585,45 @@ async def test_get_all_artists_skips_tracks_without_artist_id() -> None:
 @pytest.mark.asyncio
 async def test_get_artist_resolves_id_from_get_all_artists() -> None:
     """Каждый артист из getIndexes открывается через get_artist (не None)."""
-    provider = _make_artists_provider(
-        _artist_tracks(["Artist One", "Artist Two"]), include_unavailable=False
-    )
+    raw_tracks = _artist_tracks(["Artist One", "Artist Two"])
+    names = ["Artist One", "Artist Two"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/search":
+            return httpx.Response(
+                200,
+                json={"result": {"tracks": {"items": raw_tracks}}},
+                request=request,
+            )
+        if path in ("/artists/100", "/artists/101"):
+            index = int(path.rsplit("/", 1)[-1]) - 100
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "artist": {
+                            "id": 100 + index,
+                            "name": names[index],
+                            "counts": {
+                                "directAlbums": index + 1,
+                                "alsoAlbums": 1,
+                                "tracks": 5,
+                            },
+                        }
+                    }
+                },
+                request=request,
+            )
+        if path in ("/artists/100/direct-albums", "/artists/101/direct-albums"):
+            return httpx.Response(200, json={"result": {"albums": []}}, request=request)
+        return httpx.Response(
+            404, json={"error": {"message": "not found", "code": 404}}, request=request
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = YandexProvider({"token": "t"}, api_client=client)
+    provider._api = YandexAPI("t", client=client)
 
     try:
         artists = await provider.get_all_artists()
@@ -595,6 +633,8 @@ async def test_get_artist_resolves_id_from_get_all_artists() -> None:
 
     assert [a.id if a else None for a in resolved] == ["yandex:100", "yandex:101"]
     assert [a.name if a else None for a in resolved] == ["Artist One", "Artist Two"]
+    assert [a.album_count if a else None for a in resolved] == [2, 3]
+    assert [a.track_count if a else None for a in resolved] == [5, 5]
 
 
 @pytest.mark.asyncio
@@ -1896,3 +1936,618 @@ def test_provider_declares_lyrics() -> None:
     """LYRICS объявлен вместе с реальным get_lyrics на самом классе."""
     assert ProviderFeature.LYRICS in YandexProvider.capabilities
     assert YandexProvider.get_lyrics is not MusicProvider.get_lyrics
+
+
+# --- Real API compatibility: covers, metadata, artists, streams, previews ----
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cover_id",
+    [
+        "av/1/cover",
+        "yandex:av/1/cover",
+        "cover:av/1/cover",
+        "yandex:cover:av/1/cover",
+    ],
+)
+async def test_get_cover_strips_provider_and_cover_prefixes(cover_id: str) -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(str(request.url))
+        return httpx.Response(200, content=b"cover-bytes", request=request)
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        data = await provider.get_cover(cover_id)
+    finally:
+        await provider.close()
+
+    assert data == b"cover-bytes"
+    assert captured == [
+        "https://avatars.yandex.net/get-music-cover/av/1/cover/1000x1000"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_cover_normalizes_avatar_cover_uri() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(str(request.url))
+        return httpx.Response(200, content=b"cover-bytes", request=request)
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        data = await provider.get_cover(
+            "yandex:cover:avatars.yandex.net/get-music-content/33216/c6d507c7.p.41075/%%"
+        )
+    finally:
+        await provider.close()
+
+    assert data == b"cover-bytes"
+    assert captured == [
+        "https://avatars.yandex.net/get-music-content/33216/c6d507c7.p.41075/1000x1000"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_cover_404_and_empty_return_none() -> None:
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(404, content=b"", request=request)
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        assert await provider.get_cover("yandex:cover:missing/%%") is None
+        assert await provider.get_cover("") is None
+        assert await provider.get_cover("yandex:") is None
+    finally:
+        await provider.close()
+
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_get_cover_non_404_error_bubbles() -> None:
+    provider = _make_provider(
+        httpx.MockTransport(lambda req: httpx.Response(403, content=b"", request=req)),
+        include_unavailable=False,
+    )
+    try:
+        with pytest.raises(YandexAPIError) as exc:
+            await provider.get_cover("yandex:cover:forbidden/%%")
+        assert exc.value.code == 403
+    finally:
+        await provider.close()
+
+
+def test_to_track_fills_stream_metadata_defaults() -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(
+        {
+            "id": "1",
+            "title": "Track One",
+            "artists": [{"id": "10", "name": "Artist"}],
+            "albums": [
+                {
+                    "id": "al1",
+                    "title": "Album",
+                    "coverUri": "avatars.yandex.net/get-music-content/1/%%",
+                }
+            ],
+            "durationMs": 240000,
+            "fileSize": 0,
+        }
+    )
+
+    assert track.codec == "mp3"
+    assert track.bitrate == 320
+    assert track.file_size == 240000 * 320 // 8
+    assert track.cover_url == ("yandex:cover:avatars.yandex.net/get-music-content/1/%%")
+
+
+def test_to_track_preserves_explicit_metadata_and_estimates_by_codec() -> None:
+    provider = YandexProvider({"token": "t"})
+    explicit = provider._to_track(
+        {
+            "id": "1",
+            "title": "Explicit",
+            "codec": "flac",
+            "bitrateInKbps": 1411,
+            "fileSize": 123456,
+            "durationMs": 1000,
+        }
+    )
+    aac = provider._to_track(
+        {"id": "2", "title": "AAC", "codec": "aac", "durationMs": 100000}
+    )
+
+    assert explicit.codec == "flac"
+    assert explicit.bitrate == 1411
+    assert explicit.file_size == 123456
+    assert aac.codec == "aac"
+    assert aac.bitrate == 192
+    assert aac.file_size == 100000 * 192 // 8
+
+
+REAL_TRACK = {
+    "id": "64072310",
+    "title": "Кино",
+    "coverUri": "avatars.yandex.net/get-music-content/2358262/d217c998.a.10252343-1/%%",
+    "fileSize": 0,
+    "durationMs": 184440,
+    "available": True,
+    "artists": [{"id": "3892062", "name": "MACAN"}],
+    "albums": [
+        {
+            "id": "10252343",
+            "title": "Кино",
+            "year": 2020,
+            "genre": "rusrap",
+        }
+    ],
+}
+
+REAL_ARTIST = {
+    "id": 41075,
+    "name": "КИНО",
+    "genres": ["rusrock"],
+    "cover": {
+        "type": "from-artist-photos",
+        "uri": "avatars.yandex.net/get-music-content/33216/c6d507c7.p.41075/%%",
+        "prefix": "c6d507c7.p.41075/",
+    },
+    "counts": {
+        "tracks": 146,
+        "directAlbums": 18,
+        "alsoAlbums": 5,
+        "alsoTracks": 7,
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_search_page_real_results_shape_and_track_metadata() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        type_ = request.url.params.get("type")
+        results = [REAL_TRACK] if type_ == "track" else []
+        return httpx.Response(
+            200,
+            json={"result": {f"{type_}s": {"results": results, "total": len(results)}}},
+            request=request,
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        result = await provider.search_page(
+            "Кино", song_count=5, artist_count=0, album_count=0
+        )
+    finally:
+        await provider.close()
+
+    assert len(result.tracks) == 1
+    track = result.tracks[0]
+    assert track.id == "yandex:64072310"
+    assert track.title == "Кино"
+    assert track.codec == "mp3"
+    assert track.bitrate == 320
+    assert track.file_size == 184440 * 320 // 8
+    assert track.cover_url == (
+        "yandex:cover:avatars.yandex.net/get-music-content/"
+        "2358262/d217c998.a.10252343-1/%%"
+    )
+
+
+@pytest.mark.asyncio
+async def test_search_page_artist_dict_cover_and_counts() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        type_ = request.url.params.get("type")
+        results = [REAL_ARTIST] if type_ == "artist" else []
+        return httpx.Response(
+            200,
+            json={"result": {f"{type_}s": {"results": results, "total": len(results)}}},
+            request=request,
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        result = await provider.search_page(
+            "КИНО", song_count=0, artist_count=1, album_count=0
+        )
+    finally:
+        await provider.close()
+
+    assert len(result.artists) == 1
+    artist = result.artists[0]
+    assert artist.id == "yandex:41075"
+    assert artist.name == "КИНО"
+    assert artist.genres == ["rusrock"]
+    assert artist.cover_url == (
+        "yandex:cover:avatars.yandex.net/get-music-content/33216/c6d507c7.p.41075/%%"
+    )
+    assert artist.album_count == 23
+    assert artist.track_count == 146
+
+
+def test_artist_counts_missing_are_zero() -> None:
+    provider = YandexProvider({"token": "t"})
+    artist = provider._artist_from_raw({"id": 1, "name": "No Counts"})
+    assert artist is not None
+    assert artist.album_count == 0
+    assert artist.track_count == 0
+    assert artist.cover_url is None
+
+
+def test_to_track_flac_default_bitrate_and_cover_fallbacks() -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(
+        {
+            "id": "1",
+            "title": "FLAC default",
+            "codec": "flac",
+            "durationMs": 1000,
+        }
+    )
+    artist_items = provider._artist_from_raw(
+        {
+            "id": 2,
+            "name": "Items Cover",
+            "cover": {"itemsUri": ["avatars.yandex.net/items/%%"]},
+        }
+    )
+    artist_og = provider._artist_from_raw(
+        {"id": 3, "name": "OG Cover", "ogImage": "avatars.yandex.net/og/%%"}
+    )
+
+    assert track.bitrate == 1411
+    assert artist_items is not None
+    assert artist_items.cover_url == "yandex:cover:avatars.yandex.net/items/%%"
+    assert artist_og is not None
+    assert artist_og.cover_url == "yandex:cover:avatars.yandex.net/og/%%"
+
+
+@pytest.mark.asyncio
+async def test_open_stream_empty_track_id_raises() -> None:
+    provider = YandexProvider({"token": "t"})
+    with pytest.raises(ValueError, match="No download info"):
+        await provider.open_stream("yandex:")
+
+
+@pytest.mark.asyncio
+async def test_get_artist_numeric_uses_artist_and_direct_albums() -> None:
+    requests: list[tuple[str, dict[str, str]]] = []
+    album_a = {
+        "id": 1,
+        "title": "Album A",
+        "year": 2000,
+        "genre": "Rock",
+        "coverUri": "avatars.yandex.net/cover/a/%%",
+        "trackCount": 2,
+        "artists": [{"id": 41075, "name": "КИНО"}],
+    }
+    album_b = {
+        "id": 2,
+        "title": "Album B",
+        "year": 2001,
+        "coverUri": "avatars.yandex.net/cover/b/%%",
+        "trackCount": 3,
+        "artists": [{"id": 41075, "name": "КИНО"}],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.url.path, dict(request.url.params)))
+        if request.url.path == "/artists/41075":
+            return httpx.Response(
+                200, json={"result": {"artist": REAL_ARTIST}}, request=request
+            )
+        if request.url.path == "/artists/41075/direct-albums":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "albums": [album_a, album_a, {"title": "No id"}, album_b]
+                    }
+                },
+                request=request,
+            )
+        return httpx.Response(
+            404, json={"error": {"message": "not found", "code": 404}}, request=request
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        artist = await provider.get_artist("yandex:41075")
+    finally:
+        await provider.close()
+
+    assert artist is not None
+    assert artist.id == "yandex:41075"
+    assert artist.name == "КИНО"
+    assert artist.genres == ["rusrock"]
+    assert artist.cover_url == (
+        "yandex:cover:avatars.yandex.net/get-music-content/33216/c6d507c7.p.41075/%%"
+    )
+    assert artist.album_count == 23
+    assert artist.track_count == 146
+    assert [album.id for album in artist.albums] == ["yandex:1", "yandex:2"]
+    assert artist.albums[0].title == "Album A"
+    assert artist.albums[0].track_count == 2
+    assert artist.albums[0].cover_url == "yandex:cover:avatars.yandex.net/cover/a/%%"
+    assert requests == [
+        ("/artists/41075", {}),
+        (
+            "/artists/41075/direct-albums",
+            {"page": "0", "page-size": "100"},
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_artist_numeric_404_returns_none_without_albums_fallback() -> None:
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        return httpx.Response(
+            404, json={"error": {"message": "not found", "code": 404}}, request=request
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        assert await provider.get_artist("yandex:999") is None
+    finally:
+        await provider.close()
+
+    assert requests == ["/artists/999"]
+
+
+@pytest.mark.asyncio
+async def test_get_artist_invalid_artist_payload_returns_none() -> None:
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={"result": {"artist": {"name": "No numeric id"}}},
+            request=request,
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        assert await provider.get_artist("yandex:123") is None
+    finally:
+        await provider.close()
+
+    assert requests == ["/artists/123"]
+
+
+@pytest.mark.asyncio
+async def test_get_artist_direct_albums_404_returns_empty_list() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/artists/41075":
+            return httpx.Response(
+                200, json={"result": {"artist": REAL_ARTIST}}, request=request
+            )
+        return httpx.Response(
+            404, json={"error": {"message": "not found", "code": 404}}, request=request
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        artist = await provider.get_artist("41075")
+    finally:
+        await provider.close()
+
+    assert artist is not None
+    assert artist.albums == []
+    assert artist.album_count == 23
+
+
+@pytest.mark.asyncio
+async def test_open_stream_resolves_download_info_xml_url() -> None:
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tracks/1/download-info":
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "codec": "mp3",
+                            "gain": False,
+                            "preview": False,
+                            "bitrateInKbps": 320,
+                            "downloadInfoUrl": "https://dl.example/info.xml",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        if str(request.url) == "https://dl.example/info.xml":
+            return httpx.Response(
+                200,
+                content=(
+                    b"<download-info><host>strm.example</host>"
+                    b"<path>abc/file.mp3</path><ts>1700000000</ts>"
+                    b"<s>sig</s></download-info>"
+                ),
+                request=request,
+            )
+        requested.append(str(request.url))
+        return httpx.Response(
+            200,
+            content=b"audio-bytes",
+            headers={"content-length": "11"},
+            request=request,
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        handle = await provider.open_stream("yandex:1")
+    finally:
+        await provider.close()
+
+    chunks = [chunk async for chunk in handle]
+    assert b"".join(chunks) == b"audio-bytes"
+    assert handle.content_type == "audio/mpeg"
+    assert requested == [
+        "https://strm.example/get-mp3/sig/1700000000/abc/file.mp3?trackId=1"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "download_info",
+    [
+        pytest.param(
+            {
+                "codec": "mp3",
+                "bitrate": None,
+                "preview": False,
+                "downloadInfoUrl": "https://dl.example/info.xml",
+            },
+            id="limited-account-single-dict",
+        ),
+        pytest.param(
+            [
+                {
+                    "codec": "mp3",
+                    "bitrate": None,
+                    "preview": False,
+                    "downloadInfoUrl": "https://dl.example/info.xml",
+                }
+            ],
+            id="limited-account-list",
+        ),
+        pytest.param(
+            [
+                {
+                    "codec": "mp3",
+                    "bitrateInKbps": 128,
+                    "preview": True,
+                    "downloadInfoUrl": "https://dl.example/info.xml",
+                }
+            ],
+            id="explicit-preview",
+        ),
+    ],
+)
+async def test_open_stream_preview_only_raises_and_logs(
+    download_info: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(200, json={"result": download_info}, request=request)
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    caplog.set_level(logging.WARNING, logger="subshim_provider_yandex.provider")
+    try:
+        with pytest.raises(PreviewStreamError, match="Preview-only stream") as exc:
+            await provider.open_stream("yandex:1")
+    finally:
+        await provider.close()
+
+    assert exc.value.code == 0
+    assert "Yandex Music Plus" in exc.value.message
+    assert requests == ["https://api.music.yandex.net/tracks/1/download-info"]
+    assert "preview-only" in caplog.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_open_stream_preview_redirect_raises_and_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        if request.url.path == "/tracks/1/download-info":
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "codec": "mp3",
+                            "bitrateInKbps": 320,
+                            "preview": False,
+                            "directLink": "https://cdn.example/start.mp3",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        if str(request.url) == "https://cdn.example/start.mp3":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://cdn.example/preview.mp3"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            content=b"preview-audio",
+            headers={"content-length": "13"},
+            request=request,
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    caplog.set_level(logging.WARNING, logger="subshim_provider_yandex.provider")
+    try:
+        with pytest.raises(PreviewStreamError, match="Preview-only stream"):
+            await provider.open_stream("yandex:1")
+    finally:
+        await provider.close()
+
+    assert requested == [
+        "https://api.music.yandex.net/tracks/1/download-info",
+        "https://cdn.example/start.mp3",
+        "https://cdn.example/preview.mp3",
+    ]
+    assert "preview-only" in caplog.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_open_stream_mixed_preview_and_full_entries_selects_full() -> None:
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tracks/1/download-info":
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "codec": "mp3",
+                            "bitrateInKbps": 128,
+                            "preview": True,
+                            "downloadInfoUrl": "https://dl.example/p.xml",
+                        },
+                        {
+                            "codec": "mp3",
+                            "bitrateInKbps": 320,
+                            "preview": False,
+                            "directLink": "https://cdn.example/full.mp3",
+                        },
+                    ]
+                },
+                request=request,
+            )
+        requested.append(str(request.url))
+        return httpx.Response(200, content=b"full-audio", request=request)
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        handle = await provider.open_stream("yandex:1")
+    finally:
+        await provider.close()
+
+    chunks = [chunk async for chunk in handle]
+    assert b"".join(chunks) == b"full-audio"
+    assert requested == ["https://cdn.example/full.mp3"]

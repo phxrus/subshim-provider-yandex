@@ -4,6 +4,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- Windows CI job (`windows-latest`) running lint, format check, mypy, the unit test suite and the testkit conformance suite alongside the existing Ubuntu job.
+
+### Fixed
+- Real Yandex Music API compatibility (item 73):
+  - `/search` now accepts both the real `result.<type>s.results` shape and the legacy `result.<type>s.items` shape; empty text (`result: "text-is-empty"`, a string) and other non-dict results return an empty list instead of crashing.
+  - Streams resolve `/tracks/{id}/download-info` entries that have no `directLink` by fetching `downloadInfoUrl` XML and building `https://{host}/get-mp3/{s}/{ts}{path}?trackId={id}`; existing `directLink` and AES-CTR encrypted FLAC handling is unchanged. Both list and single-dict `result` shapes are accepted.
+  - Preview-only streams (limited accounts: a single `mp3` entry with `bitrate: null` / `preview: false`, explicit `preview: true`, or a redirect to a `preview` URL) are detected, logged as a warning and rejected with an explicit `PreviewStreamError` (Subsonic code 0 with a clear message) instead of silently serving a 30-second preview as the full track.
+  - Covers: `coverUri` values such as `avatars.yandex.net/.../%%` expand `%%` to the requested size and get an `https://` scheme/host; legacy `{size}` templates and bare URIs keep working. Artist covers from `/search` are read from the `cover.uri` object instead of `str(dict)`.
+  - `get_cover` strips `yandex:` and `cover:` prefixes (including `yandex:cover:<uri>`) and returns `None` for missing covers (404/400/empty id) per the core `bytes | None` contract.
+  - `_to_track` fills `codec`, `bitrate` and `file_size` (from API fields when present, otherwise sensible defaults and duration-based size estimation) so Subsonic responses include `contentType`, `suffix` and `bitRate` and clients such as Feishin do not hit `contentType.startsWith` TypeErrors.
+  - Artist `albumCount`/`trackCount` now come from `counts.directAlbums + counts.alsoAlbums` and `counts.tracks` instead of hardcoded zero.
+  - `get_artist` uses `/artists/{id}` (`result.artist`) and `/artists/{id}/direct-albums?page=&page-size=` (`result.albums`); numeric 404 returns `None` and there is no `/albums` fallback that 404s. Legacy non-numeric name lookup remains.
+  - API errors include sanitized request params (token-like values masked) in logs and exception messages for 400/429 and other failures; 429 and 5xx responses are retried with exponential backoff (0.5 s base, 30 s cap, `Retry-After` honored, 3 retries).
+
 ## [0.5.0] - 2026-12-22
 
 ### Added
