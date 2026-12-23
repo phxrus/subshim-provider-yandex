@@ -4,6 +4,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- `get_file_info` — signed `/get-file-info` endpoint (HMAC-SHA256 key `kzqU4XhfCaY6B6JTHODeq5`, `sign = base64(hmac)[:-1]`, `X-Yandex-Music-Client: YandexMusicDesktopAppWindows/5.95.0`) returns the full track URL on free tokens where legacy `/download-info` only gives 30-second previews. Retries on 403 with a fresh `ts`/`sign`; treats `quality == "preview"` as non-success and backs off before retrying; returns `None` when the endpoint has no `url` so the caller falls back to legacy download-info.
+- `get_similar_tracks(track_id)` — `/tracks/{id}/similar` → `result.similarTracks`; 404 returns an empty list.
+- `get_artist_tracks(artist_id, page, page_size)` — `/artists/{id}/tracks` → `result.tracks`; 404 returns an empty list.
+- `get_similar_songs(item_id, count)` — provider-level similar-tracks lookup for `yandex:track:ID` (similar tracks), `yandex:album:ID` (similar to first album track), and `yandex:artist:ID` (artist's own tracks); returns `list[Track]`.
+- **Artist-radio limitation**: `/albums/{id}/similar` and `/rotor/similar_artists` return 404, so real artist radio is unavailable through those endpoints; `get_similar_songs` for `yandex:artist:ID` returns only the artist's own tracks (own tracks; no real artist radio).
+- `Track.artist_id` / `Track.album_id` — populated from raw track data (no provider prefix) so Subsonic responses include artist/album IDs.
+
+### Changed
+- `open_stream` now probes signed `/get-file-info` first (full track, no Plus) and falls back to legacy `/tracks/{id}/download-info` when the endpoint has no usable `url`.
+
+### Fixed
+- `content_type` for `flac-mp4` codec maps to `audio/mp4`.
+
 ## [0.5.1] - 2026-12-23
 
 ### Added
