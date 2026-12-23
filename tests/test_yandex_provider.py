@@ -1948,6 +1948,12 @@ def test_provider_declares_lyrics() -> None:
     assert YandexProvider.get_lyrics is not MusicProvider.get_lyrics
 
 
+def test_provider_declares_similar_songs() -> None:
+    """SIMILAR_SONGS declared together with a real get_similar_songs override."""
+    assert ProviderFeature.SIMILAR_SONGS in YandexProvider.capabilities
+    assert YandexProvider.get_similar_songs is not MusicProvider.get_similar_songs
+
+
 # --- Real API compatibility: covers, metadata, artists, streams, previews ----
 
 
@@ -2940,4 +2946,31 @@ async def test_get_similar_songs_unknown_kind_treats_as_track() -> None:
     finally:
         await provider.close()
 
+    assert tracks == []
+
+
+@pytest.mark.asyncio
+async def test_get_similar_songs_adr_0028_native_even_when_empty() -> None:
+    """ADR-0028 contract: declared capability + override is native, never relayed.
+
+    The provider declares ``ProviderFeature.SIMILAR_SONGS`` and overrides
+    ``get_similar_songs`` on the class itself, so core >= 1.3.0 serves
+    getSimilarSongs/getSimilarSongs2 natively — calling the provider directly and
+    returning its result as-is, even when it returns ``[]`` (no fallback to
+    relay/empty).
+    """
+    assert ProviderFeature.SIMILAR_SONGS in YandexProvider.capabilities
+    assert YandexProvider.get_similar_songs is not MusicProvider.get_similar_songs
+
+    transport = _make_multi_transport(
+        {"/tracks/1/similar": {"result": {"similarTracks": []}}}
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        tracks = await provider.get_similar_songs("yandex:track:1")
+    finally:
+        await provider.close()
+
+    # Native path: the provider is called directly and its ``[]`` is returned
+    # verbatim (never converted into a relay).
     assert tracks == []

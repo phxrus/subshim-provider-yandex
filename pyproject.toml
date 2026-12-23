@@ -11,7 +11,7 @@ subshim_provider_yandex = ["manifest.json"]
 
 [project]
 name = "subshim-provider-yandex"
-version = "0.6.0"
+version = "0.6.1"
 description = "Yandex Music provider for subshim: search, tracks, albums, artists, stream, cover art"
 readme = "README.md"
 requires-python = ">=3.12"
