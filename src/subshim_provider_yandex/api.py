@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import logging
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any
@@ -12,6 +16,10 @@ import httpx
 
 BASE_URL = "https://api.music.yandex.net"
 _COVER_URL_TEMPLATE = "https://avatars.yandex.net/get-music-cover/{cover_uri}/{size}"
+# /get-file-info: HMAC-подпись привязана к десктопному X-Yandex-Music-Client;
+# на бесплатном токене отдаёт полный трек (legacy download-info — превью 30 с).
+_DESKTOP_CLIENT = "YandexMusicDesktopAppWindows/5.95.0"
+_FILE_INFO_SIGN_KEY = b"kzqU4XhfCaY6B6JTHODeq5"
 # Yandex /tracks and likes writes accept a bounded list of track ids. Chunk
 # larger requests at the same batch size as the reference provider (50).
 TRACKS_BATCH_SIZE = 50
@@ -322,6 +330,49 @@ class YandexAPI:
             return result[0]  # type: ignore[no-any-return]
         return None
 
+    async def get_similar_tracks(self, track_id: str) -> list[dict[str, Any]]:
+        """Похожие треки: ``/tracks/{id}/similar`` → ``result.similarTracks``.
+
+        404 — пустой список, остальные ошибки пробрасываются.
+        """
+        try:
+            data = await self._request(f"/tracks/{track_id}/similar")
+        except YandexAPIError as exc:
+            if exc.code == 404:
+                return []
+            raise
+        result = data.get("result")
+        if not isinstance(result, dict):
+            return []
+        similar = result.get("similarTracks")
+        return similar if isinstance(similar, list) else []
+
+    async def get_artist_tracks(
+        self, artist_id: str, *, page: int = 0, page_size: int = 50
+    ) -> list[dict[str, Any]]:
+        """Треки артиста: ``/artists/{id}/tracks`` → ``result.tracks``.
+
+        404 — пустой список, остальные ошибки пробрасываются.
+        """
+        try:
+            data = await self._request(
+                f"/artists/{artist_id}/tracks",
+                params={"page": page, "page-size": page_size},
+            )
+        except YandexAPIError as exc:
+            if exc.code == 404:
+                return []
+            raise
+        result = data.get("result")
+        if not isinstance(result, dict):
+            return []
+        tracks = result.get("tracks")
+        return (
+            [t for t in tracks if isinstance(t, dict)]
+            if isinstance(tracks, list)
+            else []
+        )
+
     async def get_tracks(self, track_ids: list[str]) -> list[dict[str, Any]]:
         """Пакетно получить треки по списку ID через ``/tracks``.
 
@@ -593,6 +644,78 @@ class YandexAPI:
                         entry["fileSize"] = file_size
             resolved.append(entry)
         return resolved
+
+    async def get_file_info(
+        self,
+        track_id: str,
+        quality: str,
+        codecs: list[str],
+        *,
+        transport: str = "raw",
+        attempts: int = 5,
+    ) -> dict[str, Any] | None:
+        """Полный трек через подписанный ``/get-file-info`` (без Plus).
+
+        ``ts + trackId + quality + ''.join(codecs) + transport`` подписывается
+        ``_FILE_INFO_SIGN_KEY`` для HMAC-SHA256, ``sign = base64(hmac)[:-1]``.
+        Заголовки: ``X-Yandex-Music-Client`` (десктоп) + ``Authorization``.
+
+        Плавающий 403 у Яндекса — повтор с новым ``ts`` и новой подписью.
+        ``quality == 'preview'`` — не успех: бэкофф и повтор (треки по
+        бесплатному токену иначе приходят как 30-секундное превью).
+        ``None`` — эндпоинт не отдал ``url``: вызывающий откатывается на
+        легаси ``/tracks/{id}/download-info``.
+        """
+        last_error: YandexAPIError | None = None
+        for attempt in range(max(1, attempts)):
+            ts = int(time.time())
+            message = f"{ts}{track_id}{quality}{''.join(codecs)}{transport}"
+            digest = hmac.new(
+                _FILE_INFO_SIGN_KEY, message.encode("utf-8"), hashlib.sha256
+            ).digest()
+            sign = base64.b64encode(digest).decode("ascii")[:-1]
+            try:
+                response = await self._client.get(
+                    BASE_URL + "/get-file-info",
+                    params={
+                        "ts": ts,
+                        "trackId": track_id,
+                        "quality": quality,
+                        "codecs": ",".join(codecs),
+                        "transports": transport,
+                        "sign": sign,
+                    },
+                    headers={
+                        "X-Yandex-Music-Client": _DESKTOP_CLIENT,
+                        "Authorization": f"OAuth {self.token}",
+                    },
+                )
+            except httpx.RequestError:
+                continue
+            if response.status_code == 403:
+                continue
+            if response.status_code != 200:
+                return None
+            try:
+                data = response.json()
+            except ValueError:
+                return None
+            if not isinstance(data, dict):
+                return None
+            result = data.get("result", data)
+            if not isinstance(result, dict):
+                return None
+            is_preview = result.get("quality") == "preview"
+            url = result.get("url")
+            if isinstance(url, str) and url and not is_preview:
+                last_error = None
+                return {"url": url, "quality": result.get("quality")}
+            if not is_preview:
+                return None
+            last_error = YandexAPIError("get-file-info returned preview")
+            await _sleep(0.4 * (attempt + 1))
+            continue
+        return None
 
     async def get_account_uid(self) -> str | None:
         """UID владельца аккаунта (нужен для likes и плейлистов).

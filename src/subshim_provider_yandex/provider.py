@@ -174,6 +174,8 @@ def _is_preview_response(response: httpx.Response) -> bool:
 
 def _content_type_for_codec(codec: str) -> str:
     """Media type for ``StreamHandle.content_type`` from a Yandex codec."""
+    if codec == "flac-mp4":
+        return "audio/mp4"
     if _is_lossless_codec(codec):
         return "audio/flac"
     if codec in ("mp3", "mpeg"):
@@ -294,6 +296,24 @@ def _select_download_info(
         tied = [info for info in positive if _bitrate_kbps(info) == lowest]
         return _pick_by_priority(tied, preference.codec_priority)
     return _pick_by_priority(pool, preference.codec_priority)
+
+
+def _file_info_request(
+    preference: _QualityPreference,
+) -> tuple[str, list[str]]:
+    """Качество и кодексы для подписанного запроса /get-file-info.
+
+    lossless -> FLAC, иначе целевой битрейт определяет качество; кодексы
+    перечисляются по приоритету (Yandex берёт первый поддерживаемый).
+    """
+    if preference.lossless:
+        return "lossless", ["flac", "flac-mp4"]
+    if (
+        preference.target_bitrate_kbps is not None
+        and preference.target_bitrate_kbps >= 320
+    ):
+        return "MP3_320", ["mp3", "mpeg"]
+    return "MP3_192", ["aac-mp4", "mp3", "mpeg"]
 
 
 def _decode_encryption_blob(value: str, *, what: str) -> bytes:
@@ -526,6 +546,16 @@ class YandexProvider(MusicProvider):
         album_title = album.get("title")
         cover_uri = self._cover_uri_from_raw(album) or self._cover_uri_from_raw(raw)
 
+        first_artist = artists[0] if artists and isinstance(artists[0], dict) else None
+        artist_id = self._artist_id(first_artist) if first_artist is not None else None
+        album_id_raw = album.get("id") if isinstance(album, dict) else None
+        album_id = (
+            str(album_id_raw)
+            if isinstance(album_id_raw, (str, int))
+            and not isinstance(album_id_raw, bool)
+            else None
+        )
+
         cover_url = self._cover_ref(cover_uri)
         duration_ms = _positive_int(raw.get("durationMs"))
         duration_seconds = duration_ms // 1000 if duration_ms is not None else None
@@ -548,6 +578,8 @@ class YandexProvider(MusicProvider):
             artist=artist_name,
             album=album_title,
             album_artist=album_artist,
+            artist_id=artist_id,
+            album_id=album_id,
             duration_seconds=duration_seconds,
             track_number=raw.get("trackPosition"),
             year=album.get("year"),
@@ -789,6 +821,38 @@ class YandexProvider(MusicProvider):
             return None
         return self._to_track(raw)
 
+    async def get_similar_songs(self, item_id: str, *, count: int = 50) -> list[Track]:
+        """Похожие треки для трека, альбома или артиста.
+
+        ``yandex:track:ID`` (или ``yandex:ID``) — похожие к треку
+        (/tracks/{id}/similar); ``yandex:album:ID`` — похожие к первому треку
+        альбома; ``yandex:artist:ID`` — собственные треки артиста
+        (/artists/{id}/tracks). Префикс провайдера отрезается перед вызовом API.
+        Возвращает list[Track], пустой список при отсутствии данных.
+        """
+        raw_id = item_id.removeprefix(f"{self.id}:")
+        kind, sep, rest = raw_id.rpartition(":")
+        if not sep:
+            kind, raw_id = "track", raw_id
+        else:
+            raw_id = rest
+        if kind == "album":
+            album = await self.get_album(raw_id)
+            ids = [
+                t.id.split(":", 1)[-1] for t in (album.tracks if album else []) if t.id
+            ]
+            if not ids:
+                return []
+            raw_tracks = await self._api.get_similar_tracks(ids[0])
+        elif kind == "artist":
+            raw_tracks = await self._api.get_artist_tracks(raw_id)
+        else:
+            raw_tracks = await self._api.get_similar_tracks(raw_id)
+        tracks = [
+            self._to_track(r) for r in raw_tracks if isinstance(r, dict) and r.get("id")
+        ]
+        return tracks[: max(0, count)]
+
     def _to_album(self, raw: dict[str, Any]) -> Album:
         """Преобразовать сырой ответ /albums/{id}/with-tracks в Album."""
         artists = raw.get("artists", [])
@@ -912,6 +976,26 @@ class YandexProvider(MusicProvider):
             return data
         return decryptor.update(data) + decryptor.finalize()
 
+    async def _file_info_variant(
+        self, track_id: str, preference: _QualityPreference
+    ) -> dict[str, Any] | None:
+        """Вариант скачивания из подписанного /get-file-info (полный трек, без Plus).
+
+        Возвращает download-info-подобный dict с ``directLink`` (взятым из
+        ``url`` от /get-file-info), либо None — тогда вызывающий откатывается
+        на легаси /tracks/{id}/download-info.
+        """
+        quality, codecs = _file_info_request(preference)
+        try:
+            info = await self._api.get_file_info(track_id, quality, codecs)
+        except YandexAPIError:
+            return None
+        if not isinstance(info, dict) or not info.get("url"):
+            return None
+        variant = dict(info)
+        variant["directLink"] = variant["url"]
+        return variant
+
     async def open_stream(
         self, track_id: str, *, quality: Quality | None = None
     ) -> StreamHandle:
@@ -923,26 +1007,31 @@ class YandexProvider(MusicProvider):
         настроенное ``extra.quality``. Для lossy выбирается лучший вариант не
          выше целевого битрейта, при его отсутствии — ближайший доступный.
         Зашифрованный поток расшифровывается AES-CTR (zero IV, hex key).
+
+        Сначала пробуем подписанный /get-file-info (полный трек на
+        бесплатном токене); если эндпоинт не отдал url — откат на легаси
+        /tracks/{id}/download-info.
         """
         raw_id = track_id.removeprefix(f"{self.id}:")
         if not raw_id:
             raise ValueError(f"No download info for track: {track_id}")
-        download_infos = await self._api.get_download_info(raw_id)
-        if not download_infos:
-            raise ValueError(f"No download info for track: {track_id}")
-        playable = [info for info in download_infos if not _is_preview_info(info)]
-        if not playable:
-            logger.warning(
-                "Yandex stream for track %s is preview-only "
-                "(limited account or missing Plus subscription)",
-                track_id,
-            )
-            raise PreviewStreamError(track_id)
-
         preference = _preference_for_quality(quality, self._quality)
-        chosen = _select_download_info(playable, preference)
+        chosen = await self._file_info_variant(raw_id, preference)
         if chosen is None:
-            raise ValueError(f"No download info for track: {track_id}")
+            download_infos = await self._api.get_download_info(raw_id)
+            if not download_infos:
+                raise ValueError(f"No download info for track: {track_id}")
+            playable = [info for info in download_infos if not _is_preview_info(info)]
+            if not playable:
+                logger.warning(
+                    "Yandex stream for track %s is preview-only "
+                    "(limited account or missing Plus subscription)",
+                    track_id,
+                )
+                raise PreviewStreamError(track_id)
+            chosen = _select_download_info(playable, preference)
+            if chosen is None:
+                raise ValueError(f"No download info for track: {track_id}")
 
         codec = _normalize_codec(chosen.get("codec"))
         content_type = _content_type_for_codec(codec)

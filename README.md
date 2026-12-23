@@ -27,6 +27,7 @@ Declared in `YandexProvider.capabilities`:
 | `playlists` | List user playlists and fetch a single playlist with tracks. |
 | `starred` | List user's liked tracks and add/remove a single track (star/unstar). |
 | `lyrics` | Get track lyrics (`get_lyrics`): plain text or synced lines with start offsets. |
+| `get_similar_songs` | Similar tracks for a track/album/artist ID (`yandex:track:ID` → `/tracks/{id}/similar`, `yandex:album:ID` → similar to first track, `yandex:artist:ID` → artist's own tracks). |
 
 Yandex-specific: lyrics for plus-only tracks (and 404/empty responses) return `None`; synced lyrics come with timed lines.
 
@@ -61,6 +62,19 @@ Yandex-specific: lyrics for plus-only tracks (and 404/empty responses) return `N
   token-like values masked (never the OAuth token). HTTP 429 and 5xx responses
   are retried up to 3 times with exponential backoff (0.5 s base, 30 s cap,
   `Retry-After` honored).
+- **Full track on free tokens**: `get_file_info` calls the signed
+  `/get-file-info` endpoint (HMAC-SHA256 with `X-Yandex-Music-Client:
+  YandexMusicDesktopAppWindows/5.95.0`, `sign = base64(hmac)[:-1]`) to obtain
+  the full-track URL where legacy `/download-info` only offers 30-second
+  previews. Retries on 403 with a fresh `ts`/`sign`; treats `quality ==
+  "preview"` as non-success and retries with backoff; falls back to legacy
+  download-info when the endpoint returns no usable URL.
+- **Similar tracks**: `get_similar_tracks(track_id)` calls
+  `/tracks/{id}/similar` → `result.similarTracks` (404 → empty list);
+  `get_artist_tracks(artist_id)` calls `/artists/{id}/tracks` → `result.tracks`
+  (404 → empty list). Provider `get_similar_songs(item_id, count)` resolves
+  `yandex:track:ID` → similar tracks, `yandex:album:ID` → similar to first
+  album track, `yandex:artist:ID` → artist's own tracks, returning `list[Track]`.
 
 ## Configuration
 

@@ -832,7 +832,8 @@ async def test_open_stream_lossless_flac_decrypts_reference_shape(
     assert b"".join(chunks) == plaintext
     assert handle.content_type == "audio/flac"
     assert handle.content_length == len(plaintext)
-    assert requested == ["https://cdn.example/f.flac"]
+    assert "/get-file-info" in requested[0]
+    assert requested[-1] == "https://cdn.example/f.flac"
 
 
 @pytest.mark.asyncio
@@ -891,7 +892,8 @@ async def test_open_stream_lossless_no_flac_falls_back_to_best_mp3() -> None:
     chunks = [chunk async for chunk in handle]
     assert b"".join(chunks) == b"raw-mp3"
     assert handle.content_type == "audio/mpeg"
-    assert requested == ["https://cdn.example/f320.mp3"]
+    assert "/get-file-info" in requested[0]
+    assert requested[-1] == "https://cdn.example/f320.mp3"
 
 
 _QUALITY_FIXTURE = [
@@ -946,7 +948,8 @@ async def test_open_stream_quality_selection(
 
     assert [chunk async for chunk in handle] == [b"audio"]
     assert handle.content_type == expected_content_type
-    assert requested == [expected_link]
+    assert "/get-file-info" in requested[0]
+    assert requested[-1] == expected_link
 
 
 @pytest.mark.asyncio
@@ -964,7 +967,8 @@ async def test_open_stream_uses_configured_quality_when_unset() -> None:
         await provider.close()
 
     assert handle.content_type == "audio/aac"
-    assert requested == ["https://cdn.example/192.aac"]
+    assert "/get-file-info" in requested[0]
+    assert requested[-1] == "https://cdn.example/192.aac"
 
 
 def test_unknown_configured_quality_raises() -> None:
@@ -1005,7 +1009,8 @@ async def test_open_stream_equal_bitrate_prefers_tier_codec(
         await provider.close()
 
     assert handle.content_type == expected_content_type
-    assert requested == [expected_link]
+    assert "/get-file-info" in requested[0]
+    assert requested[-1] == expected_link
 
 
 @pytest.mark.asyncio
@@ -1038,7 +1043,8 @@ async def test_open_stream_falls_back_to_closest_when_below_target_absent(
     finally:
         await provider.close()
 
-    assert requested == [expected_link]
+    assert "/get-file-info" in requested[0]
+    assert requested[-1] == expected_link
     assert handle.content_type == "audio/mpeg"
 
 
@@ -2396,9 +2402,10 @@ async def test_open_stream_resolves_download_info_xml_url() -> None:
     chunks = [chunk async for chunk in handle]
     assert b"".join(chunks) == b"audio-bytes"
     assert handle.content_type == "audio/mpeg"
-    assert requested == [
+    assert "/get-file-info" in requested[0]
+    assert requested[-1] == (
         "https://strm.example/get-mp3/sig/1700000000/abc/file.mp3?trackId=1"
-    ]
+    )
 
 
 @pytest.mark.asyncio
@@ -2457,7 +2464,8 @@ async def test_open_stream_preview_only_raises_and_logs(
 
     assert exc.value.code == 0
     assert "Yandex Music Plus" in exc.value.message
-    assert requests == ["https://api.music.yandex.net/tracks/1/download-info"]
+    assert "/get-file-info" in requests[0]
+    assert requests[-1] == "https://api.music.yandex.net/tracks/1/download-info"
     assert "preview-only" in caplog.text.lower()
 
 
@@ -2505,7 +2513,9 @@ async def test_open_stream_preview_redirect_raises_and_logs(
     finally:
         await provider.close()
 
-    assert requested == [
+    # Сначала get_file_info, затем download-info, редирект на превью.
+    assert "/get-file-info" in requested[0]
+    assert requested[1:] == [
         "https://api.music.yandex.net/tracks/1/download-info",
         "https://cdn.example/start.mp3",
         "https://cdn.example/preview.mp3",
@@ -2550,4 +2560,138 @@ async def test_open_stream_mixed_preview_and_full_entries_selects_full() -> None
 
     chunks = [chunk async for chunk in handle]
     assert b"".join(chunks) == b"full-audio"
-    assert requested == ["https://cdn.example/full.mp3"]
+    assert "/get-file-info" in requested[0]
+    assert requested[-1] == "https://cdn.example/full.mp3"
+
+
+TRACK1_PROVIDER = {
+    "id": "1",
+    "title": "Track One",
+    "artists": [{"id": "100", "name": "Artist One"}],
+    "albums": [
+        {
+            "id": "al1",
+            "title": "Album One",
+            "year": 2020,
+            "genre": "Rock",
+            "coverUri": "av/10994716/63a11b2a.a.2798514-0",
+        }
+    ],
+    "durationMs": 240000,
+    "trackPosition": 1,
+    "explicit": False,
+}
+
+TRACK2_PROVIDER = {
+    "id": "2",
+    "title": "Track Two",
+    "artists": [{"id": "200", "name": "Artist Two"}],
+    "albums": [],
+    "durationMs": 180000,
+    "trackPosition": 2,
+    "explicit": True,
+}
+
+
+@pytest.mark.asyncio
+async def test_get_track_artist_id_and_album_id_no_prefix() -> None:
+    """Patch 9: _to_track передаёт artist_id/album_id без префикса провайдера."""
+    transport = _make_multi_transport({"/tracks/1": {"result": [TRACK1_PROVIDER]}})
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        track = await provider.get_track("1")
+    finally:
+        await provider.close()
+
+    assert track is not None
+    assert track.id == "yandex:1"
+    assert track.artist_id == "100"
+    assert track.album_id == "al1"
+
+
+@pytest.mark.asyncio
+async def test_get_track_no_artist_or_album_ids() -> None:
+    """Если нет артиста или альбома — id равны None."""
+    raw = {"id": "2", "title": "Track Two", "artists": [], "albums": []}
+    transport = _make_multi_transport({"/tracks/2": {"result": [raw]}})
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        track = await provider.get_track("2")
+    finally:
+        await provider.close()
+
+    assert track is not None
+    assert track.id == "yandex:2"
+    assert track.artist_id is None
+    assert track.album_id is None
+
+
+@pytest.mark.asyncio
+async def test_get_similar_songs_for_track() -> None:
+    """Patch 11: yandex:track:ID -> похожие к треку."""
+    transport = _make_multi_transport(
+        {"/tracks/1/similar": {"result": {"similarTracks": [TRACK2_PROVIDER]}}}
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        tracks = await provider.get_similar_songs("yandex:track:1")
+    finally:
+        await provider.close()
+
+    assert len(tracks) == 1
+    assert tracks[0].id == "yandex:2"
+
+
+@pytest.mark.asyncio
+async def test_get_similar_songs_for_album() -> None:
+    """Patch 11: yandex:album:ID -> похожие к первому треку альбома."""
+    transport = _make_multi_transport(
+        {
+            "/albums/al1/with-tracks": {"result": ALBUM},
+            "/tracks/1/similar": {"result": {"similarTracks": [TRACK2_PROVIDER]}},
+        }
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        tracks = await provider.get_similar_songs("yandex:album:al1")
+    finally:
+        await provider.close()
+
+    assert len(tracks) == 1
+    assert tracks[0].id == "yandex:2"
+
+
+@pytest.mark.asyncio
+async def test_get_similar_songs_for_artist() -> None:
+    """Patch 11: yandex:artist:ID -> собственные треки артиста."""
+    transport = _make_multi_transport(
+        {
+            "/artists/a1/tracks": {
+                "result": {"tracks": [TRACK1_PROVIDER, TRACK2_PROVIDER]}
+            }
+        }
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        tracks = await provider.get_similar_songs("yandex:artist:a1")
+    finally:
+        await provider.close()
+
+    assert len(tracks) == 2
+    assert tracks[0].id == "yandex:1"
+    assert tracks[1].id == "yandex:2"
+
+
+@pytest.mark.asyncio
+async def test_get_similar_songs_unknown_kind_treats_as_track() -> None:
+    """Безопознанный префикс — как трек."""
+    transport = _make_multi_transport(
+        {"/tracks/1/similar": {"result": {"similarTracks": []}}}
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        tracks = await provider.get_similar_songs("yandex:1")
+    finally:
+        await provider.close()
+
+    assert tracks == []
