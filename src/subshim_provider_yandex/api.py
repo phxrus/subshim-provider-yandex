@@ -149,15 +149,16 @@ class YandexAPI:
     def __init__(self, token: str, *, client: httpx.AsyncClient | None = None) -> None:
         self.token = token
         self._owns_client = client is None
+        self._headers = {
+            "Authorization": f"OAuth {token}",
+            "User-Agent": "Subshim/0.1.0",
+            "X-Yandex-Music-Client": "YandexMusicAndroid/6.05.0",
+        }
         if client is None:
             self._client = httpx.AsyncClient(
                 timeout=30,
                 follow_redirects=True,
-                headers={
-                    "Authorization": f"OAuth {token}",
-                    "User-Agent": "Subshim/0.1.0",
-                    "X-Yandex-Music-Client": "YandexMusicAndroid/6.05.0",
-                },
+                headers=self._headers,
             )
         else:
             self._client = client
@@ -255,7 +256,12 @@ class YandexAPI:
         for attempt in range(MAX_RETRIES + 1):
             async with _request_semaphore:
                 response = await self._client.request(
-                    method, url, params=params, json=json, data=data
+                    method,
+                    url,
+                    params=params,
+                    json=json,
+                    data=data,
+                    headers=self._headers,
                 )
             status = response.status_code
             if status == 204:
@@ -331,6 +337,8 @@ class YandexAPI:
         self, query: str, *, page: int = 0, limit: int = 20
     ) -> list[dict[str, Any]]:
         """Поиск треков. Возвращает список сырых dict (режем limit)."""
+        if not query or not query.strip():
+            return []
         key = ("search_tracks", query, page, limit)
         cached = self._search_cache.get(key)
         if cached is not None:
@@ -397,6 +405,8 @@ class YandexAPI:
         Empty text (``result: "text-is-empty"``), unknown type or non-dict
         result -> [].
         """
+        if not query or not query.strip():
+            return []
         key = ("search", type_, query, page, limit)
         cached = self._search_cache.get(key)
         if cached is not None:

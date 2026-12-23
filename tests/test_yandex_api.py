@@ -2063,6 +2063,54 @@ async def test_request_204_and_non_dict_payload() -> None:
         await api.close()
 
 
+@pytest.mark.asyncio
+async def test_request_sends_auth_and_client_headers_on_regular_call() -> None:
+    """Regular (non-get_file_info) API calls must carry auth headers even with
+    an injected client, since YandexProvider always passes its own client."""
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={"result": {"tracks": {"items": []}}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        await api.search_tracks("Queen")
+    finally:
+        await api.close()
+
+    assert len(captured) == 1
+    assert captured[0].headers["Authorization"] == "OAuth token"
+    assert captured[0].headers["X-Yandex-Music-Client"] == ("YandexMusicAndroid/6.05.0")
+
+
+@pytest.mark.parametrize("query", ["", "   ", "\t\n"])
+async def test_search_empty_query_returns_empty_no_request(query: str) -> None:
+    """Empty/whitespace query must return [] without calling the Yandex API."""
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={"result": {}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.search_tracks(query) == []
+        assert await api.search(query) == []
+    finally:
+        await api.close()
+
+    assert calls == []
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

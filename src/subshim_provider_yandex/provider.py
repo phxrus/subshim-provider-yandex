@@ -791,11 +791,25 @@ class YandexProvider(MusicProvider):
         :meth:`get_artist`, поэтому артист из getIndexes открывается. Треки без
         числового ID артиста пропускаются — для них get_artist вернул бы None.
 
-        Глубина: одна страница ``search_tracks`` с ``limit=_ALL_ARTISTS_LIMIT``,
+        Глубина: одна страница ``/search`` с ``limit=_ALL_ARTISTS_LIMIT``,
         без постраничного обхода; недоступные треки отсекаются, если не
         ``include_unavailable``.
+
+        Пустой ``text`` передаётся напрямую через ``_request``, обходя
+        защиту от пустого запроса в ``search_tracks``: здесь пустой поиск
+        целенаправленно используется для Trends (реальный Yandex API для
+        ``text=""`` возвращает тренды/팔, а не ``text-is-empty``).
         """
-        raw_items = await self._api.search_tracks("", page=0, limit=_ALL_ARTISTS_LIMIT)
+        data = await self._api._request(
+            "/search",
+            params={
+                "text": "",
+                "type": "track",
+                "page": 0,
+                "nocorrect": "true",
+            },
+        )
+        raw_items = self._api._search_items(data, "tracks", _ALL_ARTISTS_LIMIT)
 
         seen: set[str] = set()
         artists: list[Artist] = []
