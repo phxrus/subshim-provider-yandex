@@ -31,6 +31,7 @@ RAW_TRACKS = [
                 "title": "Album One",
                 "year": 2020,
                 "genre": "Rock",
+                "trackPosition": {"volume": 1, "index": 1},
                 "coverUri": "av/10994716/63a11b2a.a.2798514-0",
             }
         ],
@@ -58,6 +59,7 @@ RAW_TRACKS = [
                 "title": "Album One",
                 "year": 2020,
                 "genre": "Rock",
+                "trackPosition": {"volume": 1, "index": 3},
                 "coverUri": "av/10994716/63a11b2a.a.2798514-0",
             }
         ],
@@ -712,6 +714,7 @@ PLAYLIST_TRACKS = [
                 "title": "Album One",
                 "year": 2020,
                 "genre": "Rock",
+                "trackPosition": {"volume": 1, "index": 1},
                 "coverUri": "av/10994716/63a11b2a.a.2798514-0",
             }
         ],
@@ -739,6 +742,7 @@ PLAYLIST_TRACKS = [
                 "title": "Album One",
                 "year": 2020,
                 "genre": "Rock",
+                "trackPosition": {"volume": 1, "index": 3},
                 "coverUri": "av/10994716/63a11b2a.a.2798514-0",
             }
         ],
@@ -2078,6 +2082,248 @@ def test_to_track_preserves_explicit_metadata_and_estimates_by_codec() -> None:
     assert aac.codec == "aac"
     assert aac.bitrate == 192
     assert aac.file_size == 100000 * 192 // 8
+
+
+def test_to_track_map_track_position_from_albums() -> None:
+    """track_number/disc_number/total_tracks come from albums[0], not the track."""
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(
+        {
+            "id": "1",
+            "title": "Track One",
+            "artists": [{"id": "10", "name": "Artist"}],
+            "albums": [
+                {
+                    "id": "al1",
+                    "title": "Album",
+                    "trackPosition": {"volume": 2, "index": 5},
+                    "trackCount": 12,
+                }
+            ],
+            "durationMs": 240000,
+        }
+    )
+
+    assert track.track_number == 5
+    assert track.disc_number == 2
+    assert track.total_tracks == 12
+
+
+def test_to_track_missing_albums_leave_position_fields_none() -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(
+        {
+            "id": "1",
+            "title": "No Album",
+            "artists": [{"id": "10", "name": "Artist"}],
+            "durationMs": 1000,
+        }
+    )
+
+    assert track.track_number is None
+    assert track.disc_number is None
+    assert track.total_tracks is None
+    # No albums -> falls back to track artists[0].name.
+    assert track.album_artist == "Artist"
+
+
+def test_to_track_missing_trackPosition_leaves_position_fields_none() -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(
+        {
+            "id": "1",
+            "title": "Track",
+            "artists": [{"id": "10", "name": "Artist"}],
+            "albums": [
+                {
+                    "id": "al1",
+                    "title": "Album",
+                    "trackPosition": None,
+                    "trackCount": 7,
+                }
+            ],
+            "durationMs": 1000,
+        }
+    )
+
+    assert track.track_number is None
+    assert track.disc_number is None
+    assert track.total_tracks == 7
+
+
+def test_to_track_album_artist_falls_back_to_track_artist() -> None:
+    """album_artist uses albums[0].artists[0].name, then artists[0].name."""
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(
+        {
+            "id": "1",
+            "title": "Compilation",
+            "artists": [{"id": "9", "name": "Track Artist"}],
+            "albums": [
+                {
+                    "id": "al1",
+                    "title": "Album",
+                    "artists": [{"id": "1", "name": "Album Artist"}],
+                }
+            ],
+            "durationMs": 1000,
+        }
+    )
+
+    assert track.album_artist == "Album Artist"
+
+    track2 = provider._to_track(
+        {
+            "id": "2",
+            "title": "Single",
+            "artists": [{"id": "9", "name": "Track Artist"}],
+            "albums": [{"id": "al1", "title": "Album"}],
+            "durationMs": 1000,
+        }
+    )
+
+    assert track2.album_artist == "Track Artist"
+
+
+def test_to_track_explicit_from_search_raw_explicit() -> None:
+    provider = YandexProvider({"token": "t"})
+    assert (
+        provider._to_track(
+            {
+                "id": "1",
+                "title": "T",
+                "artists": [{"id": "1", "name": "A"}],
+                "explicit": True,
+                "durationMs": 1000,
+            }
+        ).explicit
+        is True
+    )
+    assert (
+        provider._to_track(
+            {
+                "id": "2",
+                "title": "T",
+                "artists": [{"id": "1", "name": "A"}],
+                "explicit": False,
+                "durationMs": 1000,
+            }
+        ).explicit
+        is False
+    )
+
+
+def test_to_track_explicit_from_tracks_id_contentwarning_disclaimers() -> None:
+    """/tracks/{id} has no explicit key; use contentWarning/disclaimers."""
+    provider = YandexProvider({"token": "t"})
+    assert (
+        provider._to_track(
+            {
+                "id": "1",
+                "title": "T",
+                "artists": [{"id": "1", "name": "A"}],
+                "contentWarning": "explicit",
+                "disclaimers": [],
+                "durationMs": 1000,
+            }
+        ).explicit
+        is True
+    )
+    assert (
+        provider._to_track(
+            {
+                "id": "2",
+                "title": "T",
+                "artists": [{"id": "1", "name": "A"}],
+                "contentWarning": None,
+                "disclaimers": ["explicit"],
+                "durationMs": 1000,
+            }
+        ).explicit
+        is True
+    )
+    assert (
+        provider._to_track(
+            {
+                "id": "3",
+                "title": "T",
+                "artists": [{"id": "1", "name": "A"}],
+                "contentWarning": "mild",
+                "disclaimers": [],
+                "durationMs": 1000,
+            }
+        ).explicit
+        is False
+    )
+
+
+def test_to_track_explicit_prefers_search_field_over_contentwarning() -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(
+        {
+            "id": "1",
+            "title": "T",
+            "artists": [{"id": "1", "name": "A"}],
+            "explicit": False,
+            "contentWarning": "explicit",
+            "disclaimers": ["explicit"],
+            "durationMs": 1000,
+        }
+    )
+    assert track.explicit is False
+
+
+def test_to_track_extra_fields() -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(
+        {
+            "id": "1",
+            "title": "T",
+            "artists": [{"id": "1", "name": "A"}],
+            "r128": {"i": -7.07, "tp": 1.48},
+            "lyricsAvailable": True,
+            "albums": [
+                {
+                    "id": "al1",
+                    "title": "Album",
+                    "type": "single",
+                    "releaseDate": "2020-10-22T00:00:00+03:00",
+                    "labels": [{"id": "1", "name": "Label One"}],
+                }
+            ],
+            "durationMs": 1000,
+        }
+    )
+
+    assert track.extra == {
+        "r128": -7.07,
+        "r128_peak": 1.48,
+        "lyrics_available": True,
+        "album_type": "single",
+        "release_date": "2020-10-22T00:00:00+03:00",
+        "label": "Label One",
+    }
+
+
+def test_to_track_extra_fields_with_missing_optional() -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(
+        {
+            "id": "1",
+            "title": "T",
+            "artists": [{"id": "1", "name": "A"}],
+            "durationMs": 1000,
+        }
+    )
+
+    assert track.extra == {
+        "r128": None,
+        "r128_peak": None,
+        "lyrics_available": None,
+        "album_type": None,
+        "release_date": None,
+        "label": None,
+    }
 
 
 REAL_TRACK = {

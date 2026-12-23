@@ -535,9 +535,6 @@ class YandexProvider(MusicProvider):
         artist_name = ", ".join(
             a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")
         )
-        album_artist = (
-            artists[0].get("name") if artists and isinstance(artists[0], dict) else None
-        )
 
         albums = raw.get("albums", [])
         if not isinstance(albums, list):
@@ -545,6 +542,34 @@ class YandexProvider(MusicProvider):
         album = albums[0] if albums and isinstance(albums[0], dict) else {}
         album_title = album.get("title")
         cover_uri = self._cover_uri_from_raw(album) or self._cover_uri_from_raw(raw)
+
+        pos = album.get("trackPosition") or {}
+        track_number = pos.get("index") if isinstance(pos, dict) else None
+        disc_number = pos.get("volume") if isinstance(pos, dict) else None
+        total_tracks = album.get("trackCount")
+
+        album_artists = album.get("artists") or []
+        album_artist = (
+            album_artists[0].get("name")
+            if album_artists and isinstance(album_artists[0], dict)
+            else (
+                artists[0].get("name")
+                if artists and isinstance(artists[0], dict)
+                else None
+            )
+        )
+
+        disclaimers = raw.get("disclaimers") or []
+        explicit = raw.get("explicit")
+        if explicit is None:
+            explicit = (
+                raw.get("contentWarning") == "explicit" or "explicit" in disclaimers
+            )
+
+        r128 = raw.get("r128") or {}
+        r128_i = r128.get("i") if isinstance(r128, dict) else None
+        r128_tp = r128.get("tp") if isinstance(r128, dict) else None
+        labels = album.get("labels") or []
 
         first_artist = artists[0] if artists and isinstance(artists[0], dict) else None
         artist_id = self._artist_id(first_artist) if first_artist is not None else None
@@ -581,11 +606,25 @@ class YandexProvider(MusicProvider):
             artist_id=artist_id,
             album_id=album_id,
             duration_seconds=duration_seconds,
-            track_number=raw.get("trackPosition"),
+            track_number=track_number,
+            disc_number=disc_number,
+            total_tracks=total_tracks,
             year=album.get("year"),
             genre=album.get("genre"),
             cover_url=cover_url,
-            explicit=raw.get("explicit"),
+            explicit=explicit,
+            extra={
+                "r128": r128_i,
+                "r128_peak": r128_tp,
+                "lyrics_available": raw.get("lyricsAvailable"),
+                "album_type": album.get("type"),
+                "release_date": album.get("releaseDate"),
+                "label": (
+                    labels[0].get("name")
+                    if labels and isinstance(labels[0], dict)
+                    else None
+                ),
+            },
             codec=codec,
             bitrate=bitrate,
             file_size=file_size,
