@@ -7,9 +7,13 @@ import base64
 import hashlib
 import hmac
 import logging
+import secrets
 import time
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -26,10 +30,23 @@ TRACKS_BATCH_SIZE = 50
 
 # Transient API errors (429/5xx) are retried with exponential backoff. The
 # delay doubles after each retry and is capped at 30 seconds; a Retry-After
-# response header overrides the computed delay.
+# response header (delta-seconds or HTTP-date) overrides the computed delay.
 MAX_RETRIES = 3
 BACKOFF_BASE_SECONDS = 0.5
 BACKOFF_CAP_SECONDS = 30.0
+# Fraction of the backoff delay added as jitter so retries do not arrive in
+# lockstep (thundering herd).
+BACKOFF_JITTER_FRACTION = 0.2
+
+# Global cap on concurrent API requests across all YandexAPI instances, so
+# bursts cannot hammer the Yandex API.
+MAX_CONCURRENT_REQUESTS = 4
+_request_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
+
+# Search cache: recent search results are cached so repeat identical searches
+# skip the API call entirely. Bounded by entry count and TTL.
+SEARCH_CACHE_MAX_ENTRIES = 64
+SEARCH_CACHE_TTL_SECONDS = 60.0
 
 _XML_FIELDS = frozenset(
     {"host", "path", "s", "ts", "codec", "bitrate", "bitrateInKbps", "fileSize"}
@@ -40,6 +57,49 @@ logger = logging.getLogger(__name__)
 
 # Indirection so tests can replace real delays without touching asyncio.sleep.
 _sleep = asyncio.sleep
+
+# System-backed RNG for backoff jitter (not for cryptography; avoids the
+# pseudo-random generator lint rule since jitter is security-neutral).
+_system_random = secrets.SystemRandom()
+
+
+def _jitter(delay: float) -> float:
+    """Add bounded jitter to a backoff delay to avoid thundering herds."""
+    jitter = delay * BACKOFF_JITTER_FRACTION
+    return delay + _system_random.uniform(0.0, jitter)
+
+
+class _SearchCache:
+    """Size- and TTL-bounded cache for :meth:`YandexAPI.search` results."""
+
+    def __init__(self, *, max_entries: int, ttl_seconds: float) -> None:
+        self._max_entries = max_entries
+        self._ttl = ttl_seconds
+        self._entries: OrderedDict[tuple, tuple[float, Any]] = OrderedDict()
+
+    def _now(self) -> float:
+        return time.monotonic()
+
+    def get(self, key: tuple) -> Any | None:
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        expiry, value = entry
+        if self._now() > expiry:
+            del self._entries[key]
+            return None
+        self._entries.move_to_end(key)
+        return value
+
+    def set(self, key: tuple, value: Any) -> None:
+        if key in self._entries:
+            del self._entries[key]
+        self._entries[key] = (self._now() + self._ttl, value)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        self._entries.clear()
 
 
 def _strip_cover_prefixes(cover_uri: str) -> str:
@@ -101,6 +161,10 @@ class YandexAPI:
             )
         else:
             self._client = client
+        self._search_cache = _SearchCache(
+            max_entries=SEARCH_CACHE_MAX_ENTRIES,
+            ttl_seconds=SEARCH_CACHE_TTL_SECONDS,
+        )
 
     async def close(self) -> None:
         """Закрыть клиент, если он был создан внутри."""
@@ -144,16 +208,37 @@ class YandexAPI:
         return masked
 
     @staticmethod
+    def _retry_after_seconds(raw: str) -> float | None:
+        """Seconds from now until ``Retry-After``, or None when not usable.
+
+        Accepts a delta-seconds value or an HTTP-date.
+        """
+        text = raw.strip()
+        try:
+            return max(float(text), 0.0)
+        except ValueError:
+            pass
+        try:
+            when = parsedate_to_datetime(text)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(when.timestamp() - time.time(), 0.0)
+
+    @staticmethod
     def _retry_delay(response: httpx.Response, fallback: float) -> float:
-        """Delay before the next retry, honoring Retry-After when numeric."""
+        """Delay before the next retry.
+
+        Honors ``Retry-After`` (delta-seconds or HTTP-date) when present;
+        otherwise returns the jittered exponential backoff ``fallback``.
+        """
         raw = response.headers.get("Retry-After")
-        delay = fallback
         if raw:
-            try:
-                delay = float(raw)
-            except ValueError:
-                delay = fallback
-        return min(max(delay, 0.0), BACKOFF_CAP_SECONDS)
+            retry_after = YandexAPI._retry_after_seconds(raw)
+            if retry_after is not None:
+                return min(max(retry_after, 0.0), BACKOFF_CAP_SECONDS)
+        return _jitter(fallback)
 
     async def _request(
         self,
@@ -168,9 +253,10 @@ class YandexAPI:
         safe_params = self._safe_params(params)
         delay = BACKOFF_BASE_SECONDS
         for attempt in range(MAX_RETRIES + 1):
-            response = await self._client.request(
-                method, url, params=params, json=json, data=data
-            )
+            async with _request_semaphore:
+                response = await self._client.request(
+                    method, url, params=params, json=json, data=data
+                )
             status = response.status_code
             if status == 204:
                 return {}
@@ -245,6 +331,10 @@ class YandexAPI:
         self, query: str, *, page: int = 0, limit: int = 20
     ) -> list[dict[str, Any]]:
         """Поиск треков. Возвращает список сырых dict (режем limit)."""
+        key = ("search_tracks", query, page, limit)
+        cached = self._search_cache.get(key)
+        if cached is not None:
+            return cached
         data = await self._request(
             "/search",
             params={
@@ -254,7 +344,9 @@ class YandexAPI:
                 "nocorrect": "true",
             },
         )
-        return self._search_items(data, "tracks", limit)
+        items = self._search_items(data, "tracks", limit)
+        self._search_cache.set(key, items)
+        return items
 
     @staticmethod
     def _search_items(data: Any, type_: str, limit: int) -> list[dict[str, Any]]:
@@ -305,6 +397,10 @@ class YandexAPI:
         Empty text (``result: "text-is-empty"``), unknown type or non-dict
         result -> [].
         """
+        key = ("search", type_, query, page, limit)
+        cached = self._search_cache.get(key)
+        if cached is not None:
+            return cached
         data = await self._request(
             "/search",
             params={
@@ -315,7 +411,9 @@ class YandexAPI:
                 "nocorrect": "true",
             },
         )
-        return self._search_items(data, type_, limit)
+        items = self._search_items(data, type_, limit)
+        self._search_cache.set(key, items)
+        return items
 
     async def get_track(self, track_id: str) -> dict[str, Any] | None:
         """Получить трек по ID. result — список (один элемент), None если пусто/404."""
