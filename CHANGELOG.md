@@ -2,7 +2,7 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.md).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-23
 
 ### Added
 - `get_file_info` — signed `/get-file-info` endpoint (HMAC-SHA256 key `kzqU4XhfCaY6B6JTHODeq5`, `sign = base64(hmac)[:-1]`, `X-Yandex-Music-Client: YandexMusicDesktopAppWindows/5.95.0`) returns the full track URL on free tokens where legacy `/download-info` only gives 30-second previews. Retries on 403 with a fresh `ts`/`sign`; treats `quality == "preview"` as non-success and backs off before retrying; returns `None` when the endpoint has no `url` so the caller falls back to legacy download-info.
@@ -18,6 +18,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   (`MAX_CONCURRENT_REQUESTS`) so bursts cannot hammer the API.
 - A bounded, TTL search cache (`SEARCH_CACHE_MAX_ENTRIES` /
   `SEARCH_CACHE_TTL_SECONDS`) so repeat identical searches avoid extra calls.
+- **Track metadata from `albums[0]`**: `track_number`, `disc_number`,
+  `total_tracks`, `album_artist`, `explicit` and `extra` (`r128`, `r128_peak`,
+  `lyrics_available`, `album_type`, `release_date`, `label`) mapped on `Track`
+  from the `albums[0]` object (#44).
 
 ### Changed
 - `open_stream` now probes signed `/get-file-info` first (full track, no Plus) and falls back to legacy `/tracks/{id}/download-info` when the endpoint has no usable `url`.
@@ -25,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - `content_type` for `flac-mp4` codec maps to `audio/mp4`.
+- Auth headers on every API call: `Authorization`/`X-Yandex-Music-Client` built once and sent on every `_request` (not only when YandexAPI owns its client); empty/whitespace search queries return `[]` without calling `/search` (#43).
 
 ## [0.5.1] - 2026-12-23
 
