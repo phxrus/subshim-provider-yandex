@@ -2,6 +2,12 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.md).
 
+## [0.6.1] - 2026-12-23
+
+### Fixed
+- Declared `ProviderFeature.SIMILAR_SONGS` in `YandexProvider.capabilities` so `getSimilarSongs`/`getSimilarSongs2` are served natively by core >= 1.3.0 (previously not native even though `get_similar_songs` was implemented). No floor change: `subshim>=1.3.0` stays.
+- README capability row corrected: `similar_songs` (was listed as `get_similar_songs`).
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

@@ -27,7 +27,7 @@ Declared in `YandexProvider.capabilities`:
 | `playlists` | List user playlists and fetch a single playlist with tracks. |
 | `starred` | List user's liked tracks and add/remove a single track (star/unstar). |
 | `lyrics` | Get track lyrics (`get_lyrics`): plain text or synced lines with start offsets. |
-| `get_similar_songs` | Similar tracks for a track/album/artist ID (`yandex:track:ID` → `/tracks/{id}/similar`, `yandex:album:ID` → similar to first track, `yandex:artist:ID` → artist's own tracks). |
+| `similar_songs` | Similar tracks for a track/album/artist ID (`yandex:track:ID` → `/tracks/{id}/similar`, `yandex:album:ID` → similar to first track, `yandex:artist:ID` → artist's own tracks). |
 
 Yandex-specific: lyrics for plus-only tracks (and 404/empty responses) return `None`; synced lyrics come with timed lines.
 

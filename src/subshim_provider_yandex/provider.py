@@ -395,6 +395,7 @@ class YandexProvider(MusicProvider):
             ProviderFeature.PLAYLISTS,
             ProviderFeature.STARRED,
             ProviderFeature.LYRICS,
+            ProviderFeature.SIMILAR_SONGS,
         }
     )
 
