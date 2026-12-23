@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import email.utils
 import hashlib
 import hmac
 import logging
@@ -1188,10 +1190,10 @@ async def test_search_section_list_and_empty_section_are_defensive() -> None:
         "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
     try:
-        assert await api.search_tracks("Q") == [TRACK1]
-        assert await api.search_tracks("Q") == []
+        assert await api.search_tracks("Q1") == [TRACK1]
+        assert await api.search_tracks("Q2") == []
         # Real ``results`` wins over legacy ``items`` when both are present.
-        assert await api.search_tracks("Q") == [TRACK1]
+        assert await api.search_tracks("Q3") == [TRACK1]
     finally:
         await api.close()
 
@@ -1671,7 +1673,9 @@ async def test_get_artist_direct_albums_404_and_non_dict_return_empty() -> None:
 @pytest.mark.asyncio
 async def test_request_retries_429_and_5xx_with_backoff(
     recorded_sleeps: list[float],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(api_module._system_random, "uniform", lambda *a, **k: 0.0)
     responses = iter(
         [
             httpx.Response(429, json={"error": {"code": 429}}),
@@ -1703,7 +1707,9 @@ async def test_request_retries_429_and_5xx_with_backoff(
 @pytest.mark.asyncio
 async def test_request_honors_retry_after_and_caps(
     recorded_sleeps: list[float],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(api_module._system_random, "uniform", lambda *a, **k: 0.0)
     responses = iter(
         [
             httpx.Response(429, headers={"Retry-After": "2"}),
@@ -1731,9 +1737,13 @@ async def test_request_honors_retry_after_and_caps(
 
 @pytest.mark.asyncio
 async def test_request_retries_exhausted_logs_params_and_raises(
-    caplog: pytest.LogCaptureFixture, recorded_sleeps: list[float]
+    caplog: pytest.LogCaptureFixture,
+    recorded_sleeps: list[float],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(api_module._system_random, "uniform", lambda *a, **k: 0.0)
     calls = 0
+    caplog.set_level(logging.WARNING, logger="subshim_provider_yandex.api")
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal calls
@@ -1815,6 +1825,217 @@ async def test_request_payload_error_logs_params(
     assert exc.value.code == 400
     assert "params={'text': 'Queen'}" in str(exc.value)
     assert "'text': 'Queen'" in caplog.text
+
+
+# --- Y-3: 429/rate-limit hardening -----------------------------------------
+
+
+def _fixed_jitter(monkeypatch: pytest.MonkeyPatch, value: float) -> None:
+    """Force jitter to add exactly ``value`` seconds to each backoff delay."""
+    monkeypatch.setattr(api_module._system_random, "uniform", lambda *a, **k: value)
+
+
+@pytest.mark.asyncio
+async def test_request_429_retries_with_jitter_then_success(
+    recorded_sleeps: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fixed_jitter(monkeypatch, 0.1)
+    responses = iter(
+        [
+            httpx.Response(429, json={"error": {"code": 429}}),
+            httpx.Response(200, json={"result": {"ok": True}}),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = next(responses)
+        response.request = request
+        return response
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        data = await api._request("/search", params={"text": "Queen"})
+    finally:
+        await api.close()
+
+    assert data == {"result": {"ok": True}}
+    # Exponential base 0.5 s plus 0.1 s jitter.
+    assert recorded_sleeps == [0.6]
+
+
+@pytest.mark.asyncio
+async def test_request_429_honors_http_date_retry_after(
+    recorded_sleeps: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixed_now = 1000.0
+    monkeypatch.setattr(api_module.time, "time", lambda: fixed_now)
+    header = email.utils.formatdate(fixed_now + 5, usegmt=True)
+    responses = iter(
+        [
+            httpx.Response(429, headers={"Retry-After": header}),
+            httpx.Response(200, json={"result": {}}),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = next(responses)
+        response.request = request
+        return response
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api._request("/search") == {"result": {}}
+    finally:
+        await api.close()
+
+    # Retry-After is an HTTP-date 5 seconds in the future.
+    assert recorded_sleeps == [5.0]
+
+
+@pytest.mark.asyncio
+async def test_request_429_exhausted_surfaces_error(
+    recorded_sleeps: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fixed_jitter(monkeypatch, 0.0)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(429, json={"error": {"code": 429}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        with pytest.raises(YandexAPIError) as exc:
+            await api.search_tracks("Queen")
+    finally:
+        await api.close()
+
+    assert exc.value.code == 429
+    assert calls == api_module.MAX_RETRIES + 1
+    assert recorded_sleeps == [0.5, 1.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_search_cache_hit_performs_no_second_request() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"result": {"tracks": {"items": [TRACK1]}}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.search_tracks("Queen", limit=5) == [TRACK1]
+        assert await api.search_tracks("Queen", limit=5) == [TRACK1]  # cache hit
+    finally:
+        await api.close()
+
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_search_cache_different_query_makes_another_request() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"result": {"tracks": {"items": [TRACK1]}}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.search_tracks("Queen", limit=5) == [TRACK1]
+        assert await api.search_tracks("Beatles", limit=5) == [TRACK1]  # cache miss
+    finally:
+        await api.close()
+
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_search_cache_expires_after_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(api_module, "SEARCH_CACHE_TTL_SECONDS", 10.0)
+    ticks = [1000.0]
+    monkeypatch.setattr(api_module.time, "monotonic", lambda: ticks[0])
+
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"result": {"tracks": {"items": [TRACK1]}}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.search_tracks("Queen", limit=5) == [TRACK1]
+        assert calls == 1
+        ticks[0] = 1005.0  # within TTL
+        assert await api.search_tracks("Queen", limit=5) == [TRACK1]
+        assert calls == 1  # cache hit
+        ticks[0] = 1011.0  # past TTL
+        assert await api.search_tracks("Queen", limit=5) == [TRACK1]
+        assert calls == 2  # expired, refetched
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_request_concurrency_is_bounded() -> None:
+    in_flight = 0
+    max_in_flight = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        return httpx.Response(
+            200,
+            json={"result": {"tracks": {"items": []}}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        await asyncio.gather(*[api.search_tracks(f"q{i}", limit=5) for i in range(20)])
+    finally:
+        await api.close()
+
+    assert max_in_flight <= api_module.MAX_CONCURRENT_REQUESTS
 
 
 @pytest.mark.asyncio

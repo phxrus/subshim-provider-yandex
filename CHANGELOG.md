@@ -11,9 +11,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `get_similar_songs(item_id, count)` — provider-level similar-tracks lookup for `yandex:track:ID` (similar tracks), `yandex:album:ID` (similar to first album track), and `yandex:artist:ID` (artist's own tracks); returns `list[Track]`.
 - **Artist-radio limitation**: `/albums/{id}/similar` and `/rotor/similar_artists` return 404, so real artist radio is unavailable through those endpoints; `get_similar_songs` for `yandex:artist:ID` returns only the artist's own tracks (own tracks; no real artist radio).
 - `Track.artist_id` / `Track.album_id` — populated from raw track data (no provider prefix) so Subsonic responses include artist/album IDs.
+- Rate-limit hardening: HTTP 429 responses honor `Retry-After` (delta-seconds
+  or HTTP-date) and otherwise back off exponentially with jitter; retries are
+  bounded (~3 attempts) before the error is surfaced to the caller.
+- A module-level `asyncio.Semaphore` caps concurrent Yandex API requests
+  (`MAX_CONCURRENT_REQUESTS`) so bursts cannot hammer the API.
+- A bounded, TTL search cache (`SEARCH_CACHE_MAX_ENTRIES` /
+  `SEARCH_CACHE_TTL_SECONDS`) so repeat identical searches avoid extra calls.
 
 ### Changed
 - `open_stream` now probes signed `/get-file-info` first (full track, no Plus) and falls back to legacy `/tracks/{id}/download-info` when the endpoint has no usable `url`.
+- Exponential backoff for transient API errors (429/5xx) now includes jitter.
 
 ### Fixed
 - `content_type` for `flac-mp4` codec maps to `audio/mp4`.

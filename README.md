@@ -61,7 +61,11 @@ Yandex-specific: lyrics for plus-only tracks (and 404/empty responses) return `N
 - **Errors and retries**: API errors log the request method/path/params with
   token-like values masked (never the OAuth token). HTTP 429 and 5xx responses
   are retried up to 3 times with exponential backoff (0.5 s base, 30 s cap,
-  `Retry-After` honored).
+  jittered, `Retry-After` honored as delta-seconds or HTTP-date) before the
+  error is surfaced to the caller. A module-level semaphore caps concurrent
+  Yandex API requests (`MAX_CONCURRENT_REQUESTS`) so bursts cannot hammer the
+  API, and recent search results are cached (bounded size + TTL) so repeat
+  identical searches skip the call entirely.
 - **Full track on free tokens**: `get_file_info` calls the signed
   `/get-file-info` endpoint (HMAC-SHA256 with `X-Yandex-Music-Client:
   YandexMusicDesktopAppWindows/5.95.0`, `sign = base64(hmac)[:-1]`) to obtain
