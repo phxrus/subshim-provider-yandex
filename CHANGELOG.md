@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-23
+
 ### Added
 - Windows CI job (`windows-latest`) running lint, format check, mypy, the unit test suite and the testkit conformance suite alongside the existing Ubuntu job.
 
