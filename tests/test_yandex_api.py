@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs
@@ -9,7 +10,22 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 
+import subshim_provider_yandex.api as api_module
 from subshim_provider_yandex.api import LyricsLine, YandexAPI, YandexAPIError
+from subshim_provider_yandex.api import _positive_int
+
+
+@pytest.fixture(autouse=True)
+def recorded_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Replace retry sleeps with an in-memory recorder for every test."""
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(api_module, "_sleep", fake_sleep)
+    return sleeps
+
 
 TRACK1 = {
     "id": "1",
@@ -1074,3 +1090,804 @@ async def test_get_lyrics_empty_returns_none() -> None:
         assert await api.get_lyrics("empty") is None
     finally:
         await api.close()
+
+
+# --- Item 1: real /search response shapes -----------------------------------
+
+
+@pytest.mark.asyncio
+async def test_search_tracks_real_results_shape_and_limit() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["type"] == "track"
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "tracks": {"total": 2, "perPage": 10, "results": [TRACK1, TRACK2]}
+                }
+            },
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        items = await api.search_tracks("Queen", limit=1)
+    finally:
+        await api.close()
+
+    assert items == [TRACK1]
+
+
+@pytest.mark.asyncio
+async def test_search_real_results_shape_all_types() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        type_ = request.url.params["type"]
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    f"{type_}s": {
+                        "results": [{"id": f"{type_}-1"}],
+                        "total": 1,
+                    }
+                }
+            },
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        tracks = await api.search("Q", type_="track")
+        artists = await api.search("Q", type_="artist")
+        albums = await api.search("Q", type_="album")
+    finally:
+        await api.close()
+
+    assert tracks == [{"id": "track-1"}]
+    assert artists == [{"id": "artist-1"}]
+    assert albums == [{"id": "album-1"}]
+
+
+@pytest.mark.asyncio
+async def test_search_empty_text_string_result_returns_empty() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"result": "text-is-empty"}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.search_tracks("") == []
+        assert await api.search("", type_="artist") == []
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_search_section_list_and_empty_section_are_defensive() -> None:
+    responses = iter(
+        [
+            {"result": {"tracks": [TRACK1]}},
+            {"result": {"tracks": {}}},
+            {"result": {"tracks": {"results": [TRACK1], "items": [TRACK2]}}},
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=next(responses), request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api.search_tracks("Q") == [TRACK1]
+        assert await api.search_tracks("Q") == []
+        # Real ``results`` wins over legacy ``items`` when both are present.
+        assert await api.search_tracks("Q") == [TRACK1]
+    finally:
+        await api.close()
+
+
+# --- Item 2 + 10: download-info XML / preview shapes -------------------------
+
+
+DOWNLOAD_INFO_XML = (
+    b"<download-info><host>strm.example</host>"
+    b"<path>abc/file.mp3</path><ts>1700000000</ts>"
+    b"<s>sig-123</s><codec>mp3</codec>"
+    b"<bitrate>320</bitrate><fileSize>777</fileSize></download-info>"
+)
+
+
+@pytest.mark.asyncio
+async def test_get_download_info_resolves_xml_download_info_url() -> None:
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        if request.url.path == "/tracks/123/download-info":
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "codec": "mp3",
+                            "gain": False,
+                            "preview": False,
+                            "bitrateInKbps": 320,
+                            "downloadInfoUrl": "https://dl.example/info.xml",
+                        }
+                    ]
+                },
+                request=request,
+            )
+        if str(request.url) == "https://dl.example/info.xml":
+            return httpx.Response(200, content=DOWNLOAD_INFO_XML, request=request)
+        return httpx.Response(404, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        info = await api.get_download_info("123")
+    finally:
+        await api.close()
+
+    assert len(info) == 1
+    assert info[0]["directLink"] == (
+        "https://strm.example/get-mp3/sig-123/1700000000/abc/file.mp3?trackId=123"
+    )
+    assert info[0]["codec"] == "mp3"
+    assert info[0]["bitrateInKbps"] == 320
+    assert info[0]["fileSize"] == 777
+    assert requests == [
+        "https://api.music.yandex.net/tracks/123/download-info",
+        "https://dl.example/info.xml",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_download_info_merges_xml_fields_for_multi_entry() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tracks/7/download-info":
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "preview": False,
+                            "downloadInfoUrl": "https://dl.example/info.xml",
+                        },
+                        {
+                            "codec": "flac",
+                            "bitrateInKbps": 1411,
+                            "directLink": "https://cdn.example/f.flac",
+                        },
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(200, content=DOWNLOAD_INFO_XML, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        info = await api.get_download_info("7")
+    finally:
+        await api.close()
+
+    assert info[0]["codec"] == "mp3"
+    assert info[0]["bitrateInKbps"] == 320
+    assert info[0]["fileSize"] == 777
+    assert info[0]["directLink"] == (
+        "https://strm.example/get-mp3/sig-123/1700000000/abc/file.mp3?trackId=7"
+    )
+    assert info[1]["directLink"] == "https://cdn.example/f.flac"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("single_dict", [True, False], ids=["dict", "list"])
+async def test_get_download_info_flags_limited_preview_entry(
+    single_dict: bool,
+) -> None:
+    entry = {
+        "codec": "mp3",
+        "bitrate": None,
+        "preview": False,
+        "downloadInfoUrl": "https://dl.example/info.xml",
+    }
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={"result": entry if single_dict else [entry]},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        info = await api.get_download_info("1")
+    finally:
+        await api.close()
+
+    assert len(info) == 1
+    assert info[0]["preview"] is True
+    # Preview-only entries are flagged without fetching the XML direct link.
+    assert requests == ["https://api.music.yandex.net/tracks/1/download-info"]
+
+
+@pytest.mark.asyncio
+async def test_get_download_info_preview_true_entry_multi_list() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "result": [
+                    {
+                        "codec": "mp3",
+                        "preview": True,
+                        "bitrateInKbps": 128,
+                        "downloadInfoUrl": "https://dl.example/p.xml",
+                    },
+                    {
+                        "codec": "mp3",
+                        "preview": False,
+                        "bitrateInKbps": 320,
+                        "directLink": "https://cdn.example/f.mp3",
+                    },
+                ]
+            },
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        info = await api.get_download_info("1")
+    finally:
+        await api.close()
+
+    assert info[0]["preview"] is True
+    assert "directLink" not in info[0]
+    assert info[1]["directLink"] == "https://cdn.example/f.mp3"
+
+
+@pytest.mark.asyncio
+async def test_get_download_info_handles_dict_wrapper_and_snake_url() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tracks/1/download-info":
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "items": [
+                            {
+                                "codec": "mp3",
+                                "bitrateInKbps": 128,
+                                "download_info_url": "https://dl.example/info.xml",
+                            }
+                        ]
+                    }
+                },
+                request=request,
+            )
+        return httpx.Response(200, content=DOWNLOAD_INFO_XML, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        info = await api.get_download_info("1")
+    finally:
+        await api.close()
+
+    assert info[0]["directLink"] == (
+        "https://strm.example/get-mp3/sig-123/1700000000/abc/file.mp3?trackId=1"
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_download_info_empty_result_returns_empty() -> None:
+    api = YandexAPI(
+        "token",
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, json={"result": {}}, request=req)
+            )
+        ),
+    )
+    try:
+        assert await api.get_download_info("1") == []
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_download_info_xml_error_and_malformed_xml_raise() -> None:
+    bodies = iter(
+        [
+            httpx.Response(410, content=b"gone"),
+            httpx.Response(200, content=b"not xml"),
+            httpx.Response(
+                200, content=b"<download-info><host>h</host></download-info>"
+            ),
+            httpx.Response(200, content=b""),
+        ]
+    )
+    call = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call
+        call += 1
+        if request.url.path == "/tracks/1/download-info":
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "codec": "mp3",
+                            "bitrateInKbps": 320,
+                            "downloadInfoUrl": "https://dl.example/info.xml",
+                        },
+                        {
+                            "codec": "mp3",
+                            "bitrateInKbps": 128,
+                            "directLink": "https://cdn.example/f.mp3",
+                        },
+                    ]
+                },
+                request=request,
+            )
+        return next(bodies)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        with pytest.raises(YandexAPIError) as exc_410:
+            await api.get_download_info("1")
+        assert exc_410.value.code == 410
+
+        with pytest.raises(YandexAPIError, match="Invalid download-info XML"):
+            await api.get_download_info("1")
+
+        with pytest.raises(YandexAPIError, match="missing path, s, ts"):
+            await api.get_download_info("1")
+
+        with pytest.raises(YandexAPIError, match="empty body"):
+            await api.get_download_info("1")
+    finally:
+        await api.close()
+
+    assert call == 8
+
+
+# --- Item 3 + 5: cover URL normalization ------------------------------------
+
+
+def test_cover_url_normalizes_avatar_placeholder_and_scheme() -> None:
+    api = YandexAPI("token", client=MagicMock())
+
+    assert (
+        api._cover_url("avatars.yandex.net/get-music-content/123/%%", size="200x200")
+        == "https://avatars.yandex.net/get-music-content/123/200x200"
+    )
+    assert (
+        api._cover_url(
+            "https://avatars.yandex.net/get-music-content/123/%%", size="320x320"
+        )
+        == "https://avatars.yandex.net/get-music-content/123/320x320"
+    )
+    assert (
+        api._cover_url("//avatars.yandex.net/get-music-content/123/%%", size="120x120")
+        == "https://avatars.yandex.net/get-music-content/123/120x120"
+    )
+    assert (
+        api._cover_url(
+            "yandex:cover:avatars.yandex.net/get-music-content/123/%%", size="50x50"
+        )
+        == "https://avatars.yandex.net/get-music-content/123/50x50"
+    )
+    assert api._cover_url("https://cdn.example/cover.jpg") == (
+        "https://cdn.example/cover.jpg"
+    )
+    assert api._cover_url("") == ""
+
+
+@pytest.mark.asyncio
+async def test_get_cover_fetches_normalized_cover_url() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(str(request.url))
+        return httpx.Response(200, content=b"cover-bytes", request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        data = await api.get_cover(
+            "yandex:cover:avatars.yandex.net/get-music-content/123/%%",
+            size="400x400",
+        )
+    finally:
+        await api.close()
+
+    assert data == b"cover-bytes"
+    assert captured == ["https://avatars.yandex.net/get-music-content/123/400x400"]
+
+
+@pytest.mark.asyncio
+async def test_get_cover_empty_and_404_raise_api_error() -> None:
+    api = YandexAPI(
+        "token",
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(404, content=b"", request=req)
+            )
+        ),
+    )
+    try:
+        with pytest.raises(YandexAPIError) as empty_exc:
+            await api.get_cover("")
+        assert empty_exc.value.code == 404
+        with pytest.raises(YandexAPIError) as missing_exc:
+            await api.get_cover("avatars.yandex.net/missing/%%")
+        assert missing_exc.value.code == 404
+    finally:
+        await api.close()
+
+
+# --- Item 8: /artists/{id} and direct-albums --------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_artist_returns_result_artist() -> None:
+    captured: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "artist": {
+                        "id": "41075",
+                        "name": "КИНО",
+                        "counts": {"directAlbums": 18, "alsoAlbums": 5, "tracks": 146},
+                    }
+                }
+            },
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        artist = await api.get_artist("41075")
+    finally:
+        await api.close()
+
+    assert artist is not None
+    assert artist["name"] == "КИНО"
+    assert captured == ["/artists/41075"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        pytest.param(404, {"error": {"message": "not found", "code": 404}}, id="404"),
+        pytest.param(200, {"result": {}}, id="empty-result"),
+        pytest.param(200, {"result": {"artist": None}}, id="none-artist"),
+        pytest.param(200, {"result": {"artist": "bad"}}, id="bad-artist"),
+    ],
+)
+async def test_get_artist_missing_returns_none(
+    status: int, body: dict[str, Any]
+) -> None:
+    api = YandexAPI(
+        "token",
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(status, json=body, request=req)
+            )
+        ),
+    )
+    try:
+        assert await api.get_artist("999") is None
+    finally:
+        await api.close()
+
+
+@pytest.mark.asyncio
+async def test_get_artist_direct_albums_forwards_page_params() -> None:
+    captured: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(dict(request.url.params))
+        return httpx.Response(
+            200,
+            json={"result": {"albums": [{"id": 1}, "skip", {"id": 2}]}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        albums = await api.get_artist_direct_albums("41075", page=2, page_size=50)
+        defaults = await api.get_artist_direct_albums("41075")
+    finally:
+        await api.close()
+
+    assert albums == [{"id": 1}, {"id": 2}]
+    assert defaults == [{"id": 1}, {"id": 2}]
+    assert captured == [
+        {"page": "2", "page-size": "50"},
+        {"page": "0", "page-size": "100"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_artist_direct_albums_404_and_non_dict_return_empty() -> None:
+    responses = iter(
+        [
+            httpx.Response(404, json={"error": {"code": 404}}),
+            httpx.Response(200, json={"result": []}),
+        ]
+    )
+    api = YandexAPI(
+        "token",
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: next(responses))
+        ),
+    )
+    try:
+        assert await api.get_artist_direct_albums("1") == []
+        assert await api.get_artist_direct_albums("1") == []
+    finally:
+        await api.close()
+
+
+# --- Item 9: retries, backoff, safe error logging ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_request_retries_429_and_5xx_with_backoff(
+    recorded_sleeps: list[float],
+) -> None:
+    responses = iter(
+        [
+            httpx.Response(429, json={"error": {"code": 429}}),
+            httpx.Response(500, json={"error": {"code": 500}}),
+            httpx.Response(200, json={"result": {"ok": True}}),
+        ]
+    )
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        response = next(responses)
+        response.request = request
+        return response
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        data = await api._request("/search", params={"text": "Queen"})
+    finally:
+        await api.close()
+
+    assert data == {"result": {"ok": True}}
+    assert len(calls) == 3
+    assert recorded_sleeps == [0.5, 1.0]
+
+
+@pytest.mark.asyncio
+async def test_request_honors_retry_after_and_caps(
+    recorded_sleeps: list[float],
+) -> None:
+    responses = iter(
+        [
+            httpx.Response(429, headers={"Retry-After": "2"}),
+            httpx.Response(429, headers={"Retry-After": "999"}),
+            httpx.Response(429, headers={"Retry-After": "not-a-number"}),
+            httpx.Response(200, json={"result": {}}),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = next(responses)
+        response.request = request
+        return response
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api._request("/search") == {"result": {}}
+    finally:
+        await api.close()
+
+    assert recorded_sleeps == [2.0, 30.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_request_retries_exhausted_logs_params_and_raises(
+    caplog: pytest.LogCaptureFixture, recorded_sleeps: list[float]
+) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503, json={"error": {"code": 503}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    caplog.set_level(logging.WARNING, logger="subshim_provider_yandex.api")
+    try:
+        with pytest.raises(YandexAPIError) as exc:
+            await api.search_tracks("Queen")
+    finally:
+        await api.close()
+
+    assert exc.value.code == 503
+    assert "params={'text': 'Queen'" in str(exc.value)
+    assert calls == 4
+    assert recorded_sleeps == [0.5, 1.0, 2.0]
+    assert "retries exhausted" in caplog.text
+    assert "'text': 'Queen'" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_request_400_logs_params_without_leaking_token(
+    caplog: pytest.LogCaptureFixture, recorded_sleeps: list[float]
+) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(400, json={"error": {"code": 400}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    caplog.set_level(logging.WARNING, logger="subshim_provider_yandex.api")
+    try:
+        with pytest.raises(YandexAPIError) as exc:
+            await api._request(
+                "/search", params={"text": "Queen", "token": "secret-token"}
+            )
+    finally:
+        await api.close()
+
+    message = str(exc.value)
+    assert exc.value.code == 400
+    assert "params={'text': 'Queen', 'token': '***'}" in message
+    assert "secret-token" not in message
+    assert "secret-token" not in caplog.text
+    assert "'text': 'Queen'" in caplog.text
+    assert calls == 1
+    assert recorded_sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_request_payload_error_logs_params(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"error": {"code": 400, "message": "bad request"}},
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    caplog.set_level(logging.WARNING, logger="subshim_provider_yandex.api")
+    try:
+        with pytest.raises(YandexAPIError, match="bad request") as exc:
+            await api._request("/search", params={"text": "Queen"})
+    finally:
+        await api.close()
+
+    assert exc.value.code == 400
+    assert "params={'text': 'Queen'}" in str(exc.value)
+    assert "'text': 'Queen'" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_request_204_and_non_dict_payload() -> None:
+    responses = iter(
+        [
+            httpx.Response(204),
+            httpx.Response(200, json=[1, 2, 3]),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = next(responses)
+        response.request = request
+        return response
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        assert await api._request("/search") == {}
+        with pytest.raises(YandexAPIError, match="expected object"):
+            await api._request("/search")
+    finally:
+        await api.close()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (True, None),
+        ("12", 12),
+        ("not-a-number", None),
+        (1.5, None),
+        (2.0, 2),
+        (None, None),
+        (0, None),
+        (-1, None),
+    ],
+)
+def test_positive_int(value: Any, expected: int | None) -> None:
+    assert _positive_int(value) == expected
+
+
+def test_search_items_non_dict_data_returns_empty() -> None:
+    assert YandexAPI._search_items("bad", "track", 10) == []
+    assert YandexAPI._search_items(None, "artist", 10) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param("artist", id="artist"),
+        pytest.param("download", id="download-info"),
+    ],
+)
+async def test_artist_and_download_info_non_404_errors_raise(call: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"code": 400}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        with pytest.raises(YandexAPIError) as exc:
+            if call == "artist":
+                await api.get_artist("1")
+            else:
+                await api.get_download_info("1")
+        assert exc.value.code == 400
+    finally:
+        await api.close()
+
+
+def test_cover_url_legacy_template_with_http_scheme() -> None:
+    api = YandexAPI("token", client=MagicMock())
+    assert api._cover_url("https://cdn.example/{size}/cover", size="50x50") == (
+        "https://cdn.example/50x50/cover"
+    )

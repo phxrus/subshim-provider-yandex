@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +15,55 @@ _COVER_URL_TEMPLATE = "https://avatars.yandex.net/get-music-cover/{cover_uri}/{s
 # Yandex /tracks and likes writes accept a bounded list of track ids. Chunk
 # larger requests at the same batch size as the reference provider (50).
 TRACKS_BATCH_SIZE = 50
+
+# Transient API errors (429/5xx) are retried with exponential backoff. The
+# delay doubles after each retry and is capped at 30 seconds; a Retry-After
+# response header overrides the computed delay.
+MAX_RETRIES = 3
+BACKOFF_BASE_SECONDS = 0.5
+BACKOFF_CAP_SECONDS = 30.0
+
+_XML_FIELDS = frozenset(
+    {"host", "path", "s", "ts", "codec", "bitrate", "bitrateInKbps", "fileSize"}
+)
+_SENSITIVE_PARAM_PARTS = ("token", "authorization", "oauth", "password", "secret")
+
+logger = logging.getLogger(__name__)
+
+# Indirection so tests can replace real delays without touching asyncio.sleep.
+_sleep = asyncio.sleep
+
+
+def _strip_cover_prefixes(cover_uri: str) -> str:
+    """Remove provider / cover prefixes from a cover id."""
+    text = cover_uri.strip()
+    while True:
+        if text.startswith("yandex:"):
+            text = text[len("yandex:") :]
+        elif text.startswith("cover:"):
+            text = text[len("cover:") :]
+        else:
+            break
+        text = text.strip()
+    return text
+
+
+def _positive_int(value: Any) -> int | None:
+    """Return a positive int from a JSON number/numeric string, otherwise None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text.isdigit():
+            return None
+        number = int(text)
+    elif isinstance(value, int | float):
+        if isinstance(value, float) and not value.is_integer():
+            return None
+        number = int(value)
+    else:
+        return None
+    return number if number > 0 else None
 
 
 class YandexAPIError(Exception):
@@ -48,10 +100,52 @@ class YandexAPI:
             await self._client.aclose()
 
     def _cover_url(self, cover_uri: str, *, size: str = "1000x1000") -> str:
-        if "{size}" in cover_uri:
-            replaced = cover_uri.replace("{size}", size)
+        raw = _strip_cover_prefixes(cover_uri)
+        if not raw:
+            return ""
+        if "%%" in raw:
+            replaced = raw.replace("%%", size)
+            if replaced.startswith(("http://", "https://")):
+                return replaced
+            if replaced.startswith("//"):
+                return f"https:{replaced}"
+            return f"https://{replaced}"
+        if "{size}" in raw:
+            replaced = raw.replace("{size}", size)
+            if replaced.startswith(("http://", "https://")):
+                return replaced
             return f"https://avatars.yandex.net/get-music-cover/{replaced}"
-        return _COVER_URL_TEMPLATE.format(cover_uri=cover_uri, size=size)
+        if raw.startswith(("http://", "https://")):
+            return raw
+        if raw.startswith("//"):
+            return f"https:{raw}"
+        return _COVER_URL_TEMPLATE.format(cover_uri=raw, size=size)
+
+    @staticmethod
+    def _safe_params(params: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Return request params with token-like values masked."""
+        if not params:
+            return None
+        masked: dict[str, Any] = {}
+        for key, value in params.items():
+            key_lower = str(key).lower()
+            if any(part in key_lower for part in _SENSITIVE_PARAM_PARTS):
+                masked[key] = "***"
+            else:
+                masked[key] = value
+        return masked
+
+    @staticmethod
+    def _retry_delay(response: httpx.Response, fallback: float) -> float:
+        """Delay before the next retry, honoring Retry-After when numeric."""
+        raw = response.headers.get("Retry-After")
+        delay = fallback
+        if raw:
+            try:
+                delay = float(raw)
+            except ValueError:
+                delay = fallback
+        return min(max(delay, 0.0), BACKOFF_CAP_SECONDS)
 
     async def _request(
         self,
@@ -63,28 +157,81 @@ class YandexAPI:
         data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         url = f"{BASE_URL}{path}"
-        response = await self._client.request(
-            method, url, params=params, json=json, data=data
-        )
-        if response.status_code == 204:
-            return {}
-        if response.status_code != 200:
-            raise YandexAPIError(
-                f"Yandex API error {response.status_code}", response.status_code
+        safe_params = self._safe_params(params)
+        delay = BACKOFF_BASE_SECONDS
+        for attempt in range(MAX_RETRIES + 1):
+            response = await self._client.request(
+                method, url, params=params, json=json, data=data
             )
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise YandexAPIError(f"Invalid JSON: {exc}", response.status_code) from exc
-        if isinstance(payload, dict) and "error" in payload:
-            error = payload["error"] if isinstance(payload["error"], dict) else {}
-            raise YandexAPIError(
-                error.get("message", "Yandex API error"),
-                error.get("code", response.status_code),
-            )
-        if not isinstance(payload, dict):
-            raise YandexAPIError("Invalid JSON: expected object", response.status_code)
-        return payload  # type: ignore[no-any-return]
+            status = response.status_code
+            if status == 204:
+                return {}
+            if status == 429 or 500 <= status < 600:
+                if attempt < MAX_RETRIES:
+                    wait = self._retry_delay(response, delay)
+                    logger.warning(
+                        "Yandex API transient %s on %s %s params=%s; "
+                        "retry %d/%d in %.2fs",
+                        status,
+                        method,
+                        path,
+                        safe_params,
+                        attempt + 1,
+                        MAX_RETRIES,
+                        wait,
+                    )
+                    await _sleep(wait)
+                    delay = min(delay * 2, BACKOFF_CAP_SECONDS)
+                    continue
+                logger.warning(
+                    "Yandex API error %s on %s %s params=%s (retries exhausted)",
+                    status,
+                    method,
+                    path,
+                    safe_params,
+                )
+                raise YandexAPIError(
+                    f"Yandex API error {status} for {method} {path} "
+                    f"params={safe_params}",
+                    status,
+                )
+            if status != 200:
+                logger.warning(
+                    "Yandex API error %s on %s %s params=%s",
+                    status,
+                    method,
+                    path,
+                    safe_params,
+                )
+                raise YandexAPIError(
+                    f"Yandex API error {status} for {method} {path} "
+                    f"params={safe_params}",
+                    status,
+                )
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise YandexAPIError(f"Invalid JSON: {exc}", status) from exc
+            if isinstance(payload, dict) and "error" in payload:
+                error = payload["error"] if isinstance(payload["error"], dict) else {}
+                code = error.get("code", status)
+                message = error.get("message", "Yandex API error")
+                logger.warning(
+                    "Yandex API payload error %s on %s %s params=%s: %s",
+                    code,
+                    method,
+                    path,
+                    safe_params,
+                    message,
+                )
+                raise YandexAPIError(
+                    f"{message} (for {method} {path} params={safe_params})",
+                    code,
+                )
+            if not isinstance(payload, dict):
+                raise YandexAPIError("Invalid JSON: expected object", status)
+            return payload  # type: ignore[no-any-return]
+        raise YandexAPIError("Yandex API retries exhausted")
 
     async def search_tracks(
         self, query: str, *, page: int = 0, limit: int = 20
@@ -99,10 +246,40 @@ class YandexAPI:
                 "nocorrect": "true",
             },
         )
-        items = data.get("result", {}).get("tracks", {}).get("items", [])
-        if not isinstance(items, list):
+        return self._search_items(data, "tracks", limit)
+
+    @staticmethod
+    def _search_items(data: Any, type_: str, limit: int) -> list[dict[str, Any]]:
+        """Extract search items from real and legacy Yandex response shapes.
+
+        Real API: ``result.<type>s.results`` (for example ``result.tracks.results``).
+        Legacy/mock shape: ``result.<type>s.items``. Empty text returns
+        ``result: "text-is-empty"`` (a string), and missing/non-dict results
+        yield an empty list instead of raising.
+        """
+        if not isinstance(data, dict):
             return []
-        return items[:limit]
+        result = data.get("result")
+        if not isinstance(result, dict):
+            return []
+        normalized = type_[:-1] if type_.endswith("s") else type_
+        keys = (f"{normalized}s", type_)
+        items: list[Any] = []
+        for key in dict.fromkeys(keys):
+            section = result.get(key)
+            if isinstance(section, list):
+                items = section
+                break
+            if not isinstance(section, dict):
+                continue
+            for field in ("results", "items"):
+                value = section.get(field)
+                if isinstance(value, list):
+                    items = value
+                    break
+            if items or section:
+                break
+        return [item for item in items if isinstance(item, dict)][:limit]
 
     async def search(
         self,
@@ -114,9 +291,11 @@ class YandexAPI:
     ) -> list[dict[str, Any]]:
         """Search for one type (track/artist/album) with pagination.
 
-        Yandex /search accepts ``type``, ``page`` and ``limit``; ``result.<type>s.items``
-        contains the found objects of that type. Returns raw dicts sliced to
-        ``limit``. Empty/unknown type or non-dict result -> [].
+        Yandex /search accepts ``type``, ``page`` and ``limit``; real responses
+        use ``result.<type>s.results`` and legacy/mock responses use
+        ``result.<type>s.items``. Returns raw dicts sliced to ``limit``.
+        Empty text (``result: "text-is-empty"``), unknown type or non-dict
+        result -> [].
         """
         data = await self._request(
             "/search",
@@ -128,17 +307,7 @@ class YandexAPI:
                 "nocorrect": "true",
             },
         )
-        result = data.get("result")
-        if not isinstance(result, dict):
-            return []
-        section_key = f"{type_}s"
-        section = result.get(section_key)
-        if not isinstance(section, dict):
-            return []
-        items = section.get("items", [])
-        if not isinstance(items, list):
-            return []
-        return items[:limit]
+        return self._search_items(data, type_, limit)
 
     async def get_track(self, track_id: str) -> dict[str, Any] | None:
         """Получить трек по ID. result — список (один элемент), None если пусто/404."""
@@ -220,18 +389,210 @@ class YandexAPI:
             return result  # type: ignore[no-any-return]
         return None
 
+    async def get_artist(self, artist_id: str) -> dict[str, Any] | None:
+        """Get an artist by ID from ``/artists/{id}`` (``result.artist``).
+
+        404 or a missing/empty ``result.artist`` -> None. There is no
+        ``/albums`` fallback: that endpoint 404s for artists.
+        """
+        try:
+            data = await self._request(f"/artists/{artist_id}")
+        except YandexAPIError as exc:
+            if exc.code == 404:
+                return None
+            raise
+        result = data.get("result")
+        if isinstance(result, dict):
+            artist = result.get("artist")
+            if isinstance(artist, dict) and artist:
+                return artist  # type: ignore[no-any-return]
+        return None
+
+    async def get_artist_direct_albums(
+        self, artist_id: str, *, page: int = 0, page_size: int = 100
+    ) -> list[dict[str, Any]]:
+        """Get an artist's direct albums via ``/artists/{id}/direct-albums``.
+
+        Yandex returns ``result.albums``. 404/empty -> [].
+        """
+        try:
+            data = await self._request(
+                f"/artists/{artist_id}/direct-albums",
+                params={"page": str(page), "page-size": str(page_size)},
+            )
+        except YandexAPIError as exc:
+            if exc.code == 404:
+                return []
+            raise
+        result = data.get("result")
+        if isinstance(result, dict):
+            albums = result.get("albums")
+            if isinstance(albums, list):
+                return [album for album in albums if isinstance(album, dict)]
+        return []
+
+    @staticmethod
+    def _download_info_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
+        """Normalize /download-info ``result`` into a list of entry dicts."""
+        result = data.get("result")
+        if isinstance(result, list):
+            return [dict(entry) for entry in result if isinstance(entry, dict)]
+        if isinstance(result, dict):
+            items = result.get("items")
+            if isinstance(items, list):
+                return [dict(entry) for entry in items if isinstance(entry, dict)]
+            entry_keys = (
+                "codec",
+                "directLink",
+                "downloadInfoUrl",
+                "download_info_url",
+                "preview",
+            )
+            if any(key in result for key in entry_keys):
+                return [dict(result)]
+        return []
+
+    @staticmethod
+    def _download_info_url(info: dict[str, Any]) -> str | None:
+        """Return the ``downloadInfoUrl`` from a download-info entry."""
+        for key in ("downloadInfoUrl", "download_info_url"):
+            value = info.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    @staticmethod
+    def _entry_bitrate_kbps(info: dict[str, Any]) -> int | None:
+        """Bitrate from a download-info entry, or None when absent."""
+        for key in ("bitrateInKbps", "bitrate", "bitRate"):
+            raw = info.get(key)
+            if isinstance(raw, bool) or not isinstance(raw, int | float):
+                continue
+            return max(0, int(raw))
+        return None
+
+    @classmethod
+    def _is_preview_only_entry(
+        cls, entries: list[dict[str, Any]], info: dict[str, Any]
+    ) -> bool:
+        """Detect a limited-account preview-only download-info entry.
+
+        Limited accounts return a single ``mp3`` entry with ``bitrate: null``
+        (and sometimes ``preview: false``) plus ``downloadInfoUrl``. Explicit
+        ``preview: true`` entries are always previews.
+        """
+        if info.get("preview") is True:
+            return True
+        if len(entries) != 1:
+            return False
+        direct_link = info.get("directLink")
+        if isinstance(direct_link, str) and direct_link:
+            return False
+        if cls._download_info_url(info) is None:
+            return False
+        bitrate = cls._entry_bitrate_kbps(info)
+        return bitrate is None or bitrate <= 0
+
+    @staticmethod
+    def _parse_download_info_xml(xml_data: str | bytes) -> dict[str, str]:
+        """Parse the XML returned by ``downloadInfoUrl`` into fields."""
+        if not xml_data:
+            raise YandexAPIError("Invalid download-info XML: empty body")
+        try:
+            root = ET.fromstring(xml_data)  # noqa: S314 - trusted Yandex endpoint
+        except ET.ParseError as exc:
+            raise YandexAPIError(f"Invalid download-info XML: {exc}") from exc
+        fields: dict[str, str] = {}
+        for element in root.iter():
+            tag = str(element.tag).rsplit("}", 1)[-1]
+            if tag not in _XML_FIELDS or element.text is None:
+                continue
+            value = element.text.strip()
+            if value and tag not in fields:
+                fields[tag] = value
+        return fields
+
+    @staticmethod
+    def _build_direct_link(track_id: str, fields: dict[str, str]) -> str:
+        """Build the direct stream URL from parsed download-info XML fields."""
+        host = fields.get("host", "")
+        path = fields.get("path", "")
+        signature = fields.get("s", "")
+        timestamp = fields.get("ts", "")
+        missing = [
+            name
+            for name, value in (
+                ("host", host),
+                ("path", path),
+                ("s", signature),
+                ("ts", timestamp),
+            )
+            if not value
+        ]
+        if missing:
+            raise YandexAPIError(
+                "Invalid download-info XML: missing " + ", ".join(missing)
+            )
+        if not path.startswith("/"):
+            path = f"/{path}"
+        return (
+            f"https://{host}/get-mp3/{signature}/{timestamp}{path}?trackId={track_id}"
+        )
+
+    async def _fetch_download_info_xml(self, url: str) -> dict[str, str]:
+        """Fetch and parse the XML behind a ``downloadInfoUrl``."""
+        response = await self._client.get(url)
+        if response.status_code != 200:
+            raise YandexAPIError(
+                f"Download-info XML error {response.status_code}",
+                response.status_code,
+            )
+        return self._parse_download_info_xml(response.content)
+
     async def get_download_info(self, track_id: str) -> list[dict[str, Any]]:
-        """Получить варианты скачивания. 404/пусто -> [] (не падать)."""
+        """Get download variants for a track.
+
+        The real API response is a list of entries (a single dict is also
+        accepted) with ``downloadInfoUrl`` instead of ``directLink``. The XML
+        at that URL is fetched and parsed into
+        ``https://{host}/get-mp3/{s}/{ts}{path}?trackId={id}``. Entries that
+        already contain ``directLink`` (legacy/mock shapes) are kept as-is.
+        Preview-only entries are flagged with ``preview: True``. 404/empty -> [].
+        """
         try:
             data = await self._request(f"/tracks/{track_id}/download-info")
         except YandexAPIError as exc:
             if exc.code == 404:
                 return []
             raise
-        result = data.get("result")
-        if isinstance(result, list):
-            return result
-        return []
+        entries = self._download_info_entries(data)
+        resolved: list[dict[str, Any]] = []
+        for original in entries:
+            entry = dict(original)
+            if self._is_preview_only_entry(entries, entry):
+                entry["preview"] = True
+                resolved.append(entry)
+                continue
+            direct_link = entry.get("directLink")
+            if not isinstance(direct_link, str) or not direct_link:
+                info_url = self._download_info_url(entry)
+                if info_url is not None:
+                    fields = await self._fetch_download_info_xml(info_url)
+                    entry["directLink"] = self._build_direct_link(str(track_id), fields)
+                    if not entry.get("codec") and fields.get("codec"):
+                        entry["codec"] = fields["codec"]
+                    if not self._entry_bitrate_kbps(entry):
+                        raw_bitrate = fields.get("bitrateInKbps") or fields.get(
+                            "bitrate"
+                        )
+                        bitrate = _positive_int(raw_bitrate)
+                        if bitrate is not None:
+                            entry["bitrateInKbps"] = bitrate
+                    file_size = _positive_int(fields.get("fileSize"))
+                    if not _positive_int(entry.get("fileSize")) and file_size:
+                        entry["fileSize"] = file_size
+            resolved.append(entry)
+        return resolved
 
     async def get_account_uid(self) -> str | None:
         """UID владельца аккаунта (нужен для likes и плейлистов).
@@ -411,6 +772,8 @@ class YandexAPI:
     async def get_cover(self, cover_uri: str, *, size: str = "1000x1000") -> bytes:
         """Получить обложку альбома байтами."""
         url = self._cover_url(cover_uri, size=size)
+        if not url:
+            raise YandexAPIError("Cover error 404", 404)
         response = await self._client.get(url)
         if response.status_code != 200:
             raise YandexAPIError(
