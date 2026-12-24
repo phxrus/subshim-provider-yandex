@@ -2,6 +2,15 @@
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.md).
 
+## [Unreleased]
+
+## [0.6.2] - 2026-12-24
+
+### Fixed
+- `get_file_info` now unwraps the Yandex `{'downloadInfo': {...}}` response wrapper before reading `url`/`codec`/`bitrate`/`transport`, so full-track streams are no longer lost (`url == None`).
+- `_file_info_request` always requests `('lossless', ['flac', 'mp3'])`: on a free token (`hasPlus: false`) Yandex serves the full stream only for `lossless` (server upgrades to mp3 320); `MP3_320`/`MP3_192` yielded a 30-second preview. Paid tokens use the same full-quality request.
+- `_request` retries a flaky `403` on `/tracks/{id}/download-info` like `429`/`5xx` (bounded retries + backoff unchanged).
+
 ## [0.6.1] - 2026-12-23
 
 ### Fixed

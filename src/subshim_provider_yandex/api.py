@@ -266,7 +266,11 @@ class YandexAPI:
             status = response.status_code
             if status == 204:
                 return {}
-            if status == 429 or 500 <= status < 600:
+            if (
+                status == 429
+                or 500 <= status < 600
+                or (status == 403 and path.endswith("/download-info"))
+            ):
                 if attempt < MAX_RETRIES:
                     wait = self._retry_delay(response, delay)
                     logger.warning(
@@ -813,11 +817,20 @@ class YandexAPI:
             result = data.get("result", data)
             if not isinstance(result, dict):
                 return None
+            nested = result.get("downloadInfo")
+            if isinstance(nested, dict):
+                result = nested
             is_preview = result.get("quality") == "preview"
             url = result.get("url")
             if isinstance(url, str) and url and not is_preview:
                 last_error = None
-                return {"url": url, "quality": result.get("quality")}
+                return {
+                    "url": url,
+                    "quality": result.get("quality"),
+                    "codec": result.get("codec"),
+                    "bitrate": result.get("bitrate"),
+                    "transport": result.get("transport"),
+                }
             if not is_preview:
                 return None
             last_error = YandexAPIError("get-file-info returned preview")

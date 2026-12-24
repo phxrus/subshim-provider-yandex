@@ -1925,6 +1925,190 @@ async def test_request_429_exhausted_surfaces_error(
     assert recorded_sleeps == [0.5, 1.0, 2.0]
 
 
+# --- Y1: 403 retry on /download-info + nested downloadInfo -------------------
+
+
+@pytest.mark.asyncio
+async def test_request_retries_403_on_download_info_then_succeeds(
+    recorded_sleeps: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(api_module._system_random, "uniform", lambda *a, **k: 0.0)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(403, json={"error": {"code": 403}}, request=request)
+        return httpx.Response(200, json={"result": {"ok": True}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        data = await api._request("/tracks/1/download-info")
+    finally:
+        await api.close()
+
+    assert data == {"result": {"ok": True}}
+    assert calls == 2
+    assert recorded_sleeps == [0.5]
+
+
+@pytest.mark.asyncio
+async def test_request_403_on_non_download_info_is_not_retried(
+    recorded_sleeps: list[float],
+) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(403, json={"error": {"code": 403}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        with pytest.raises(YandexAPIError) as exc:
+            await api._request("/tracks/1")
+    finally:
+        await api.close()
+
+    assert exc.value.code == 403
+    assert calls == 1
+    assert recorded_sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_get_file_info_unwraps_download_info_wrapper() -> None:
+    """A {'downloadInfo': {...}} wrapper is unwrapped before reading url/codec/bitrate/transport."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["quality"] == "lossless"
+        assert request.url.params["codecs"] == "flac,mp3"
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "downloadInfo": {
+                        "url": "https://strm.example/get-mp3/sig/ts/file.mp3?trackId=1",
+                        "quality": "mp3",
+                        "codec": "mp3",
+                        "bitrate": 320,
+                        "transport": "raw",
+                    }
+                }
+            },
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        info = await api.get_file_info("1", "lossless", ["flac", "mp3"])
+    finally:
+        await api.close()
+
+    assert info is not None
+    assert info["url"] == "https://strm.example/get-mp3/sig/ts/file.mp3?trackId=1"
+    assert info["codec"] == "mp3"
+    assert info["bitrate"] == 320
+    assert info["transport"] == "raw"
+
+
+@pytest.mark.asyncio
+async def test_get_file_info_top_level_url_still_works() -> None:
+    """Non-wrapped (top-level) result keeps working."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "url": "https://strm.example/file.mp3?trackId=1",
+                    "quality": "mp3",
+                    "codec": "mp3",
+                    "bitrate": 320,
+                    "transport": "raw",
+                }
+            },
+            request=request,
+        )
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        info = await api.get_file_info("1", "lossless", ["flac", "mp3"])
+    finally:
+        await api.close()
+
+    assert info is not None
+    assert info["url"] == "https://strm.example/file.mp3?trackId=1"
+    assert info["codec"] == "mp3"
+    assert info["bitrate"] == 320
+    assert info["transport"] == "raw"
+
+
+@pytest.mark.asyncio
+async def test_request_retries_403_on_download_info_exhausted(
+    recorded_sleeps: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(api_module._system_random, "uniform", lambda *a, **k: 0.0)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(403, json={"error": {"code": 403}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        with pytest.raises(YandexAPIError) as exc:
+            await api._request("/tracks/1/download-info")
+    finally:
+        await api.close()
+
+    assert exc.value.code == 403
+    assert calls == api_module.MAX_RETRIES + 1
+    assert recorded_sleeps == [0.5, 1.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_request_429_on_download_info_still_retries(
+    recorded_sleeps: list[float],
+) -> None:
+    """429 on /download-info retries like before (unchanged behaviour)."""
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, json={"error": {"code": 429}}, request=request)
+        return httpx.Response(200, json={"result": {"ok": True}}, request=request)
+
+    api = YandexAPI(
+        "token", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    try:
+        data = await api._request("/tracks/1/download-info")
+    finally:
+        await api.close()
+
+    assert data == {"result": {"ok": True}}
+    assert calls == 2
+
+
+# --- End Y1 ---
+
+
 @pytest.mark.asyncio
 async def test_search_cache_hit_performs_no_second_request() -> None:
     calls = 0
@@ -2217,6 +2401,9 @@ async def test_get_file_info_signs_and_returns_url() -> None:
     assert info == {
         "url": "https://get-file.example/full.mp3",
         "quality": "MP3_320",
+        "codec": "mp3",
+        "bitrate": None,
+        "transport": None,
     }
     assert len(captured) == 1
     assert "/get-file-info" in captured[0]
@@ -2248,6 +2435,9 @@ async def test_get_file_info_retries_on_403() -> None:
     assert info == {
         "url": "https://get-file.example/full.mp3",
         "quality": None,
+        "codec": None,
+        "bitrate": None,
+        "transport": None,
     }
     assert attempts == 3
 

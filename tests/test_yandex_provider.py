@@ -980,6 +980,48 @@ def test_unknown_configured_quality_raises() -> None:
         YandexProvider({"token": "t", "extra": {"quality": "NOT_A_CODEC"}})
 
 
+# --- Y1: _file_info_request always requests lossless/flac+mp3 ----------------
+
+
+def test_file_info_request_always_lossless_flac_mp3_for_lossless_preference() -> None:
+    from subshim_provider_yandex.provider import (
+        _QualityPreference,
+        _file_info_request,
+    )
+
+    preference = _QualityPreference(
+        lossless=True, target_bitrate_kbps=None, codec_priority=("flac", "flac-mp4")
+    )
+    assert _file_info_request(preference) == ("lossless", ["flac", "mp3"])
+
+
+def test_file_info_request_always_lossless_flac_mp3_for_lossy_preference() -> None:
+    from subshim_provider_yandex.provider import (
+        _QualityPreference,
+        _file_info_request,
+    )
+
+    preference = _QualityPreference(
+        lossless=False, target_bitrate_kbps=320, codec_priority=("mp3", "mpeg")
+    )
+    assert _file_info_request(preference) == ("lossless", ["flac", "mp3"])
+
+
+def test_file_info_request_always_lossless_flac_mp3_for_medium_preference() -> None:
+    from subshim_provider_yandex.provider import (
+        _QualityPreference,
+        _file_info_request,
+    )
+
+    preference = _QualityPreference(
+        lossless=False, target_bitrate_kbps=192, codec_priority=("aac-mp4", "aac")
+    )
+    assert _file_info_request(preference) == ("lossless", ["flac", "mp3"])
+
+
+# --- End Y1 ---
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("quality", "expected_link", "expected_content_type"),

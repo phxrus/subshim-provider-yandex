@@ -303,17 +303,12 @@ def _file_info_request(
 ) -> tuple[str, list[str]]:
     """Качество и кодексы для подписанного запроса /get-file-info.
 
-    lossless -> FLAC, иначе целевой битрейт определяет качество; кодексы
-    перечисляются по приоритету (Yandex берёт первый поддерживаемый).
+    Always requests lossless/flac+mp3. On a free token (hasPlus: false) Yandex
+    only serves the full stream when asked for lossless and upgrades it to mp3
+    320; MP3_320/MP3_192 would yield a 30-second preview. Paid tokens also get
+    the full-quality request — same path is fine for both.
     """
-    if preference.lossless:
-        return "lossless", ["flac", "flac-mp4"]
-    if (
-        preference.target_bitrate_kbps is not None
-        and preference.target_bitrate_kbps >= 320
-    ):
-        return "MP3_320", ["mp3", "mpeg"]
-    return "MP3_192", ["aac-mp4", "mp3", "mpeg"]
+    return "lossless", ["flac", "mp3"]
 
 
 def _decode_encryption_blob(value: str, *, what: str) -> bytes:
