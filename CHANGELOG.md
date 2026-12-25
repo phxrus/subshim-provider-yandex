@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - `open_stream(..., range_header=...)`: optional Range passthrough for direct links with 206 `Content-Range`/`Content-Length` relay, 416 total reporting, 200 local-slice fallback, and AES-CTR counter seek so encrypted ranges decrypt to the correct bytes.
 
+### Fixed
+- Track metadata now reports `bitrate` in bits per second (raw kbps values and codec defaults are converted), canonicalizes codec names (`mpeg` -> `mp3`), prefers nested `downloadInfo` and the stream variant actually selected by `open_stream` (bounded per-track cache) over nominal fallbacks, and computes `file_size` estimates as `duration_ms * bitrate // 8000`.
+
 ## [0.6.2] - 2026-12-24
 
 ### Fixed
