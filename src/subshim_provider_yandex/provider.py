@@ -172,6 +172,25 @@ def _is_preview_response(response: httpx.Response) -> bool:
     return False
 
 
+def _content_range_span(value: str | None) -> tuple[int, int] | None:
+    """Start/end offsets from a ``Content-Range: bytes A-B/N`` header."""
+    if not value:
+        return None
+    match = re.match(r"^\s*bytes\s+(\d+)-(\d+)/(?:\d+|\*)\s*$", value, re.IGNORECASE)
+    if match is None:
+        return None
+    start, end = int(match.group(1)), int(match.group(2))
+    if end < start:
+        return None
+    return start, end
+
+
+async def _empty_iterator() -> AsyncIterator[bytes]:
+    """Async iterator that yields no bytes (used for 416 handles)."""
+    for _ in ():
+        yield b""
+
+
 def _content_type_for_codec(codec: str) -> str:
     """Media type for ``StreamHandle.content_type`` from a Yandex codec."""
     if codec == "flac-mp4":
@@ -348,8 +367,13 @@ def _encryption_params(info: dict[str, Any]) -> tuple[str, str | None] | None:
     return key_raw, iv
 
 
-def _decryptor_for(info: dict[str, Any]) -> Any | None:
-    """Build an AES-CTR decryptor for an encrypted download-info entry."""
+def _decryptor_for(info: dict[str, Any], *, offset: int = 0) -> Any | None:
+    """Build an AES-CTR decryptor for an encrypted download-info entry.
+
+    ``offset`` is the ciphertext byte offset of the response body start
+    (Range request). Advance the 128-bit counter by whole blocks and discard
+    the leading keystream bytes for the intra-block remainder.
+    """
     params = _encryption_params(info)
     if params is None:
         return None
@@ -365,7 +389,14 @@ def _decryptor_for(info: dict[str, Any]) -> Any | None:
             iv += bytes(4)
         if len(iv) != 16:
             raise ValueError(f"Unsupported AES-CTR IV length: {len(iv)} bytes")
-    return Cipher(algorithms.AES(key), modes.CTR(iv)).decryptor()
+    block_offset, skip = divmod(offset, 16)
+    if block_offset:
+        counter = (int.from_bytes(iv, "big") + block_offset) % (1 << 128)
+        iv = counter.to_bytes(16, "big")
+    decryptor = Cipher(algorithms.AES(key), modes.CTR(iv)).decryptor()
+    if skip:
+        decryptor.update(bytes(skip))
+    return decryptor
 
 
 class YandexProvider(MusicProvider):
@@ -1046,7 +1077,11 @@ class YandexProvider(MusicProvider):
         return variant
 
     async def open_stream(
-        self, track_id: str, *, quality: Quality | None = None
+        self,
+        track_id: str,
+        *,
+        quality: Quality | None = None,
+        range_header: str | None = None,
     ) -> StreamHandle:
         """Открыть стрим трека.
 
@@ -1060,6 +1095,11 @@ class YandexProvider(MusicProvider):
         Сначала пробуем подписанный /get-file-info (полный трек на
         бесплатном токене); если эндпоинт не отдал url — откат на легаси
         /tracks/{id}/download-info.
+
+        Optional ``range_header`` forwards a single Range request to the
+        upstream direct link and relays 206/416 metadata via dynamic
+        ``status_code``/``content_range`` attributes; encrypted streams seek
+        the AES-CTR counter to the ciphertext offset of the requested range.
         """
         raw_id = track_id.removeprefix(f"{self.id}:")
         if not raw_id:
@@ -1089,16 +1129,30 @@ class YandexProvider(MusicProvider):
         if not isinstance(direct_link, str) or not direct_link:
             raise ValueError(f"No directLink for track: {track_id}")
 
-        decryptor = _decryptor_for(chosen)
-
-        request = self._api._client.build_request("GET", direct_link)
+        encrypted = _encryption_params(chosen) is not None
+        if encrypted:
+            # Validate key/IV before opening the upstream response.
+            _decryptor_for(chosen)
+        has_range = bool(range_header)
+        headers: dict[str, str] | None = None
+        if range_header:
+            headers = {"Range": range_header}
+        request = self._api._client.build_request("GET", direct_link, headers=headers)
         response = await self._api._client.send(
             request, stream=True, follow_redirects=True
         )
-        if response.status_code != 200:
+        status_code = response.status_code
+        if status_code == 416 and has_range:
+            content_range = response.headers.get("content-range")
+            await response.aclose()
+            handle = StreamHandle(_empty_iterator(), content_type, 0)
+            handle.status_code = 416  # type: ignore[attr-defined]
+            handle.content_range = content_range  # type: ignore[attr-defined]
+            return handle
+        if status_code not in (200, 206) or (status_code == 206 and not has_range):
             await response.aclose()
             raise ValueError(
-                f"Direct link fetch failed {response.status_code} for track: {track_id}"
+                f"Direct link fetch failed {status_code} for track: {track_id}"
             )
         if _is_preview_response(response):
             await response.aclose()
@@ -1109,6 +1163,9 @@ class YandexProvider(MusicProvider):
             )
             raise PreviewStreamError(track_id)
 
+        content_range = (
+            response.headers.get("content-range") if status_code == 206 else None
+        )
         content_length_raw = response.headers.get("content-length")
         try:
             content_length = int(content_length_raw) if content_length_raw else None
@@ -1116,6 +1173,21 @@ class YandexProvider(MusicProvider):
             content_length = None
         if content_length == 0:
             content_length = None
+        if content_length is None and status_code == 206 and content_range:
+            span = _content_range_span(content_range)
+            if span is not None:
+                content_length = span[1] - span[0] + 1
+
+        decrypt_offset = 0
+        if encrypted and status_code == 206:
+            span = _content_range_span(content_range)
+            if span is None:
+                await response.aclose()
+                raise ValueError(
+                    f"Missing Content-Range start for encrypted range: {track_id}"
+                )
+            decrypt_offset = span[0]
+        decryptor = _decryptor_for(chosen, offset=decrypt_offset)
 
         async def _iterator() -> AsyncIterator[bytes]:
             try:
@@ -1131,11 +1203,19 @@ class YandexProvider(MusicProvider):
             finally:
                 await response.aclose()
 
-        return StreamHandle(
+        handle = StreamHandle(
             iterator=_iterator(),
             content_type=content_type,
             content_length=content_length,
         )
+        if has_range:
+            if status_code == 206:
+                handle.status_code = 206  # type: ignore[attr-defined]
+                if content_range is not None:
+                    handle.content_range = content_range  # type: ignore[attr-defined]
+            else:
+                handle.status_code = 200  # type: ignore[attr-defined]
+        return handle
 
     @staticmethod
     def _playlist_cover_url(raw: dict[str, Any]) -> str | None:

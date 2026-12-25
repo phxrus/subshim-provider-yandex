@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import logging
 from typing import Any
 from urllib.parse import parse_qs
@@ -1141,6 +1142,189 @@ async def test_open_stream_direct_link_failure_raises() -> None:
             await provider.open_stream("yandex:1", quality=Quality.HIGH)
     finally:
         await provider.close()
+
+
+class _TrackingStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _make_range_transport(
+    stream_handler: Any, info: dict[str, Any] | None = None
+) -> httpx.MockTransport:
+    chosen = info or _download_info("mp3", 320, "https://cdn.example/r.mp3")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/get-file-info" in str(request.url):
+            return httpx.Response(404, json={}, request=request)
+        if "/download-info" in str(request.url):
+            return httpx.Response(200, json={"result": [chosen]}, request=request)
+        return stream_handler(request)
+
+    return httpx.MockTransport(handler)
+
+
+def test_open_stream_signature_accepts_range_header() -> None:
+    provider = YandexProvider({"token": "t"})
+    assert "range_header" in inspect.signature(provider.open_stream).parameters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("range_header", "content_range", "body_len"),
+    [
+        ("bytes=100-199", "bytes 100-199/1000", 100),
+        ("bytes=100-", "bytes 100-999/1000", 900),
+        ("bytes=-50", "bytes 950-999/1000", 50),
+    ],
+)
+async def test_open_stream_range_206_relays_upstream(
+    range_header: str, content_range: str, body_len: int
+) -> None:
+    body = bytes(i % 251 for i in range(body_len))
+    seen: list[httpx.Request] = []
+
+    def stream_handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            206,
+            content=body,
+            headers={"Content-Range": content_range},
+            request=request,
+        )
+
+    provider = _make_stream_provider(_make_range_transport(stream_handler))
+    try:
+        handle = await provider.open_stream(
+            "yandex:1", quality=Quality.HIGH, range_header=range_header
+        )
+    finally:
+        await provider.close()
+
+    chunks = [chunk async for chunk in handle]
+    assert b"".join(chunks) == body
+    assert seen[-1].headers["range"] == range_header
+    assert getattr(handle, "status_code", None) == 206
+    assert getattr(handle, "content_range", None) == content_range
+    assert handle.content_length == body_len
+    assert handle.content_type == "audio/mpeg"
+
+
+@pytest.mark.asyncio
+async def test_open_stream_range_upstream_200_falls_back_to_full() -> None:
+    full = b"full-stream-audio"
+    seen: list[httpx.Request] = []
+
+    def stream_handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=full, request=request)
+
+    provider = _make_stream_provider(_make_range_transport(stream_handler))
+    try:
+        handle = await provider.open_stream(
+            "yandex:1", quality=Quality.HIGH, range_header="bytes=10-19"
+        )
+    finally:
+        await provider.close()
+
+    chunks = [chunk async for chunk in handle]
+    assert b"".join(chunks) == full
+    assert seen[-1].headers["range"] == "bytes=10-19"
+    assert getattr(handle, "status_code", None) == 200
+    assert getattr(handle, "content_range", None) is None
+    assert handle.content_length == len(full)
+
+
+@pytest.mark.asyncio
+async def test_open_stream_range_416_reports_total_and_closes() -> None:
+    tracking = _TrackingStream([b"ignored"])
+    seen: list[httpx.Request] = []
+
+    def stream_handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            416,
+            headers={"Content-Range": "bytes */1000"},
+            stream=tracking,
+            request=request,
+        )
+
+    provider = _make_stream_provider(_make_range_transport(stream_handler))
+    try:
+        handle = await provider.open_stream(
+            "yandex:1", quality=Quality.HIGH, range_header="bytes=5000-"
+        )
+    finally:
+        await provider.close()
+
+    assert seen[-1].headers["range"] == "bytes=5000-"
+    assert tracking.closed is True
+    assert getattr(handle, "status_code", None) == 416
+    assert getattr(handle, "content_range", None) == "bytes */1000"
+    assert [chunk async for chunk in handle] == []
+
+
+@pytest.mark.asyncio
+async def test_open_stream_range_encrypted_ctr_seek_matches_full_slice() -> None:
+    key = b"\x11" * 16
+    iv = bytes(range(16))
+    plaintext = b"fLaC" + bytes(i % 251 for i in range(600))
+    ciphertext = _encrypt_aes_ctr(plaintext, key, iv=iv)
+    start, end = 37, 125
+    info = _download_info(
+        "flac",
+        1411,
+        "https://cdn.example/f.flac",
+        encryption={
+            "key": base64.b64encode(key).decode("ascii"),
+            "iv": base64.b64encode(iv).decode("ascii"),
+        },
+    )
+    seen: list[httpx.Request] = []
+
+    def stream_handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        assert request.headers["range"] == f"bytes={start}-{end}"
+        body = ciphertext[start : end + 1]
+        return httpx.Response(
+            206,
+            content=body,
+            headers={
+                "Content-Range": f"bytes {start}-{end}/{len(ciphertext)}",
+                "Content-Length": str(len(body)),
+            },
+            request=request,
+        )
+
+    provider = _make_stream_provider(_make_range_transport(stream_handler, info))
+    try:
+        handle = await provider.open_stream(
+            "yandex:1",
+            quality=Quality.LOSSLESS,
+            range_header=f"bytes={start}-{end}",
+        )
+    finally:
+        await provider.close()
+
+    chunks = [chunk async for chunk in handle]
+    full_decrypted = provider._decrypt_flac(ciphertext, info)
+    assert b"".join(chunks) == full_decrypted[start : end + 1]
+    assert b"".join(chunks) == plaintext[start : end + 1]
+    assert getattr(handle, "status_code", None) == 206
+    assert (
+        getattr(handle, "content_range", None)
+        == f"bytes {start}-{end}/{len(ciphertext)}"
+    )
+    assert handle.content_length == end - start + 1
+    assert seen[-1].headers["range"] == f"bytes={start}-{end}"
 
 
 @pytest.mark.parametrize(
