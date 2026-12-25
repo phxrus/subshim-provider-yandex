@@ -4,6 +4,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- `open_stream(..., range_header=...)`: optional Range passthrough for direct links with 206 `Content-Range`/`Content-Length` relay, 416 total reporting, 200 local-slice fallback, and AES-CTR counter seek so encrypted ranges decrypt to the correct bytes.
+
 ## [0.6.2] - 2026-12-24
 
 ### Fixed
