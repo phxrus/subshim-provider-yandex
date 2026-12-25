@@ -7,6 +7,7 @@ import binascii
 import logging
 import os
 import re
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -40,7 +41,15 @@ _ARTIST_LOOKUP_LIMIT = 50
 # Page size used when loading an artist's direct albums.
 _ARTIST_ALBUMS_PAGE_SIZE = 100
 _DEFAULT_TRACK_CODEC = "mp3"
-_DEFAULT_TRACK_BITRATE_KBPS = 320
+_DEFAULT_TRACK_BITRATE_BPS = 320_000
+_DEFAULT_AAC_BITRATE_BPS = 192_000
+_DEFAULT_LOSSLESS_BITRATE_BPS = 1_411_000
+_KBPS_TO_BPS = 1000
+# Yandex reports kbps (320, 1411); generic bitrate/bitRate values this large
+# are already bits per second (for example 320000).
+_BPS_BITRATE_THRESHOLD = 10_000
+_STREAM_QUALITY_CACHE_MAX_ENTRIES = 512
+_CODEC_ALIASES: dict[str, str] = {"mpeg": "mp3"}
 
 # Preferred codec order for equal-bitrate ties. The bitrate target wins; the
 # codec order only breaks a tie (AAC over MP3 for LOW/MEDIUM, MP3 for HIGH).
@@ -104,19 +113,37 @@ def _normalize_codec(codec: Any) -> str:
     return codec.strip().lower() if isinstance(codec, str) else ""
 
 
+def _canonical_codec(codec: Any) -> str:
+    """Return the canonical provider codec name (``mpeg`` -> ``mp3``)."""
+    normalized = _normalize_codec(codec)
+    return _CODEC_ALIASES.get(normalized, normalized)
+
+
 def _is_lossless_codec(codec: str) -> bool:
     """True for FLAC variants (``flac``/``flac-mp4``)."""
     return codec in _LOSSLESS_CODECS or codec.startswith("flac")
 
 
-def _bitrate_kbps(info: dict[str, Any]) -> int:
-    """Bitrate from a download-info entry (0 when missing/invalid)."""
+def _bitrate_bps(info: dict[str, Any]) -> int:
+    """Bitrate in bits per second from a Yandex info dict (0 when missing).
+
+    ``bitrateInKbps`` (and download-info entries) are kbps; generic
+    ``bitrate``/``bitRate`` keys are treated as kbps unless already in bps.
+    """
     for key in ("bitrateInKbps", "bitrate", "bitRate"):
-        raw = info.get(key)
-        if isinstance(raw, bool) or not isinstance(raw, int | float):
+        value = _positive_int(info.get(key))
+        if value is None:
             continue
-        return max(0, int(raw))
+        if key == "bitrateInKbps" or value < _BPS_BITRATE_THRESHOLD:
+            return value * _KBPS_TO_BPS
+        return value
     return 0
+
+
+def _bitrate_kbps(info: dict[str, Any]) -> int:
+    """Bitrate from a download-info entry in kbps (0 when missing/invalid)."""
+    bps = _bitrate_bps(info)
+    return bps // _KBPS_TO_BPS if bps else 0
 
 
 def _positive_int(value: Any) -> int | None:
@@ -147,13 +174,13 @@ def _non_negative_int(value: Any) -> int | None:
     return number if number >= 0 else None
 
 
-def _default_bitrate_for_codec(codec: str) -> int:
-    """Sensible fallback bitrate when the track API omits it."""
+def _default_bitrate_bps_for_codec(codec: str) -> int:
+    """Fallback bitrate in bits/sec when the track API omits it."""
     if _is_lossless_codec(codec):
-        return 1411
+        return _DEFAULT_LOSSLESS_BITRATE_BPS
     if codec in ("aac", "aac-mp4", "he-aac", "he-aac-mp4"):
-        return 192
-    return _DEFAULT_TRACK_BITRATE_KBPS
+        return _DEFAULT_AAC_BITRATE_BPS
+    return _DEFAULT_TRACK_BITRATE_BPS
 
 
 def _is_preview_info(info: dict[str, Any]) -> bool:
@@ -453,6 +480,18 @@ class YandexProvider(MusicProvider):
             )
         ) in (True, "true", "1")
         self._api = YandexAPI(token, client=api_client or httpx.AsyncClient(timeout=30))
+        self._stream_quality: OrderedDict[str, tuple[str, int]] = OrderedDict()
+
+    def _remember_stream_quality(self, track_id: str, info: dict[str, Any]) -> None:
+        """Remember the actually selected stream codec/bitrate (bounded cache)."""
+        codec = _canonical_codec(info.get("codec"))
+        bitrate = _bitrate_bps(info)
+        if not codec and not bitrate:
+            return
+        self._stream_quality[track_id] = (codec, bitrate)
+        self._stream_quality.move_to_end(track_id)
+        while len(self._stream_quality) > _STREAM_QUALITY_CACHE_MAX_ENTRIES:
+            self._stream_quality.popitem(last=False)
 
     async def close(self) -> None:
         """Закрыть API-клиент."""
@@ -552,9 +591,12 @@ class YandexProvider(MusicProvider):
     def _to_track(self, raw: dict[str, Any]) -> Track:
         """Convert a raw API track dict to :class:`Track` with stream metadata.
 
-        The track API omits codec/bitrate and often reports ``fileSize: 0``;
-        fill sensible defaults (mp3/320 kbps, estimated size from duration) so
-        Subsonic ``contentType``/``suffix``/``bitRate`` are never null.
+        ``Track.bitrate`` is in bits per second (core ``TrackQuality``
+        semantics). Explicit API metadata and the actually selected stream
+        variant take precedence over nominal fallbacks; the track API omits
+        codec/bitrate and often reports ``fileSize: 0``, so fill sensible
+        defaults (mp3/320000 bps, estimated size from duration) so Subsonic
+        ``contentType``/``suffix``/``bitRate`` are never null.
         """
         artists = raw.get("artists", [])
         if not isinstance(artists, list):
@@ -612,16 +654,24 @@ class YandexProvider(MusicProvider):
         duration_ms = _positive_int(raw.get("durationMs"))
         duration_seconds = duration_ms // 1000 if duration_ms is not None else None
 
-        codec = _normalize_codec(raw.get("codec")) or _DEFAULT_TRACK_CODEC
-        bitrate = (
-            _positive_int(raw.get("bitrateInKbps"))
-            or _positive_int(raw.get("bitrate"))
-            or _positive_int(raw.get("bitRate"))
-            or _default_bitrate_for_codec(codec)
-        )
+        codec = _canonical_codec(raw.get("codec"))
+        bitrate_bps = _bitrate_bps(raw)
+        for nested_key in ("downloadInfo", "download_info"):
+            nested = raw.get(nested_key)
+            if isinstance(nested, dict):
+                codec = codec or _canonical_codec(nested.get("codec"))
+                bitrate_bps = bitrate_bps or _bitrate_bps(nested)
+                break
+        cached = self._stream_quality.get(str(raw.get("id", "")))
+        if cached is not None:
+            cached_codec, cached_bitrate = cached
+            codec = cached_codec or codec
+            bitrate_bps = cached_bitrate or bitrate_bps
+        codec = codec or _DEFAULT_TRACK_CODEC
+        bitrate = bitrate_bps or _default_bitrate_bps_for_codec(codec)
         file_size = _positive_int(raw.get("fileSize")) or _positive_int(raw.get("size"))
         if file_size is None and duration_ms is not None:
-            file_size = duration_ms * bitrate // 8
+            file_size = duration_ms * bitrate // 8000
 
         return Track(
             id=f"yandex:{raw.get('id', '')}",
@@ -1122,7 +1172,7 @@ class YandexProvider(MusicProvider):
             if chosen is None:
                 raise ValueError(f"No download info for track: {track_id}")
 
-        codec = _normalize_codec(chosen.get("codec"))
+        codec = _canonical_codec(chosen.get("codec"))
         content_type = _content_type_for_codec(codec)
 
         direct_link = chosen.get("directLink")
@@ -1162,6 +1212,7 @@ class YandexProvider(MusicProvider):
                 track_id,
             )
             raise PreviewStreamError(track_id)
+        self._remember_stream_quality(raw_id, chosen)
 
         content_range = (
             response.headers.get("content-range") if status_code == 206 else None

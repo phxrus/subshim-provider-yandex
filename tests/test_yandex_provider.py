@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from subshim.core.models import Lyrics, LyricsLine, Quality
 from subshim.core.provider import MusicProvider
+from subshim.core.quality import TrackQuality
 from subshim_provider_yandex.api import YandexAPI, YandexAPIError
 from subshim_provider_yandex.provider import (
     PreviewStreamError,
@@ -2287,8 +2288,8 @@ def test_to_track_fills_stream_metadata_defaults() -> None:
     )
 
     assert track.codec == "mp3"
-    assert track.bitrate == 320
-    assert track.file_size == 240000 * 320 // 8
+    assert track.bitrate == 320_000
+    assert track.file_size == 240000 * 320_000 // 8000
     assert track.cover_url == ("yandex:cover:avatars.yandex.net/get-music-content/1/%%")
 
 
@@ -2309,11 +2310,147 @@ def test_to_track_preserves_explicit_metadata_and_estimates_by_codec() -> None:
     )
 
     assert explicit.codec == "flac"
-    assert explicit.bitrate == 1411
+    assert explicit.bitrate == 1_411_000
     assert explicit.file_size == 123456
     assert aac.codec == "aac"
-    assert aac.bitrate == 192
-    assert aac.file_size == 100000 * 192 // 8
+    assert aac.bitrate == 192_000
+    assert aac.file_size == 100000 * 192_000 // 8000
+
+
+@pytest.mark.parametrize(
+    ("raw_quality", "expected_codec", "expected_bitrate"),
+    [
+        ({"codec": "mp3", "bitrateInKbps": 320}, "mp3", 320_000),
+        ({"codec": "aac", "bitrate": 192}, "aac", 192_000),
+        ({"codec": "mp3", "bitrate": 320_000}, "mp3", 320_000),
+        ({"codec": "mp3", "bitRate": 320_000}, "mp3", 320_000),
+        ({"codec": "mp3", "bitRate": 128}, "mp3", 128_000),
+        ({"codec": "MPEG", "bitrateInKbps": 128}, "mp3", 128_000),
+        ({"codec": "FLAC", "bitrateInKbps": 1411}, "flac", 1_411_000),
+        ({"codec": "flac-mp4"}, "flac-mp4", 1_411_000),
+        ({"codec": "aac"}, "aac", 192_000),
+        ({}, "mp3", 320_000),
+        ({"codec": "mp3", "bitrateInKbps": 0}, "mp3", 320_000),
+    ],
+)
+def test_to_track_bitrate_units_and_codec_variants(
+    raw_quality: dict[str, Any], expected_codec: str, expected_bitrate: int
+) -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(
+        {"id": "1", "title": "T", "durationMs": 100000, **raw_quality}
+    )
+
+    assert track.codec == expected_codec
+    assert track.bitrate == expected_bitrate
+    assert track.file_size == 100000 * expected_bitrate // 8000
+    expected_lossless = 1 if expected_codec == "flac" else 0
+    assert TrackQuality(bitrate=track.bitrate, codec=track.codec).rank() == (
+        expected_lossless,
+        expected_bitrate,
+    )
+
+
+def test_to_track_uses_nested_download_info_metadata() -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(
+        {
+            "id": "1",
+            "title": "T",
+            "durationMs": 2000,
+            "downloadInfo": {"codec": "mp3", "bitrate": 320},
+        }
+    )
+    explicit = provider._to_track(
+        {
+            "id": "2",
+            "title": "T",
+            "codec": "aac",
+            "bitrateInKbps": 192,
+            "downloadInfo": {"codec": "mp3", "bitrate": 320},
+        }
+    )
+
+    assert (track.codec, track.bitrate, track.file_size) == (
+        "mp3",
+        320_000,
+        2000 * 320_000 // 8000,
+    )
+    assert (explicit.codec, explicit.bitrate) == ("aac", 192_000)
+
+
+@pytest.mark.asyncio
+async def test_stream_selection_fixes_nominal_192k_to_actual_320k() -> None:
+    """A track nominal AAC 192k must report the stream actually selected (MP3 320k)."""
+    streamed: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/get-file-info" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "downloadInfo": {
+                            "url": "https://cdn.example/320.mp3",
+                            "quality": "lossless",
+                            "codec": "mp3",
+                            "bitrate": 320,
+                            "transport": "raw",
+                        }
+                    }
+                },
+                request=request,
+            )
+        streamed.append(str(request.url))
+        return httpx.Response(200, content=b"audio", request=request)
+
+    provider = _make_stream_provider(httpx.MockTransport(handler))
+    try:
+        handle = await provider.open_stream("yandex:1")
+        await handle.close()
+        track = provider._to_track(
+            {"id": "1", "title": "Actual 320", "codec": "aac", "durationMs": 100000}
+        )
+    finally:
+        await provider.close()
+
+    assert streamed == ["https://cdn.example/320.mp3"]
+    assert (track.codec, track.bitrate) == ("mp3", 320_000)
+    assert track.file_size == 100000 * 320_000 // 8000
+
+
+@pytest.mark.asyncio
+async def test_stream_selection_records_download_info_actual_aac() -> None:
+    """Legacy download-info selection records the chosen AAC 192k variant."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/get-file-info" in str(request.url):
+            return httpx.Response(404, json={"error": {"code": 404}}, request=request)
+        if "/download-info" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        _download_info("aac", 192, "https://cdn.example/192.aac"),
+                        _download_info("mp3", 320, "https://cdn.example/320.mp3"),
+                    ]
+                },
+                request=request,
+            )
+        return httpx.Response(200, content=b"audio", request=request)
+
+    provider = _make_stream_provider(httpx.MockTransport(handler))
+    try:
+        handle = await provider.open_stream("yandex:1", quality=Quality.MEDIUM)
+        await handle.close()
+        track = provider._to_track(
+            {"id": "1", "title": "Actual 192", "codec": "mp3", "durationMs": 1000}
+        )
+    finally:
+        await provider.close()
+
+    assert (track.codec, track.bitrate) == ("aac", 192_000)
+    assert track.file_size == 1000 * 192_000 // 8000
 
 
 def test_to_track_map_track_position_from_albums() -> None:
@@ -2618,8 +2755,8 @@ async def test_search_page_real_results_shape_and_track_metadata() -> None:
     assert track.id == "yandex:64072310"
     assert track.title == "Кино"
     assert track.codec == "mp3"
-    assert track.bitrate == 320
-    assert track.file_size == 184440 * 320 // 8
+    assert track.bitrate == 320_000
+    assert track.file_size == 184440 * 320_000 // 8000
     assert track.cover_url == (
         "yandex:cover:avatars.yandex.net/get-music-content/"
         "2358262/d217c998.a.10252343-1/%%"
@@ -2687,7 +2824,7 @@ def test_to_track_flac_default_bitrate_and_cover_fallbacks() -> None:
         {"id": 3, "name": "OG Cover", "ogImage": "avatars.yandex.net/og/%%"}
     )
 
-    assert track.bitrate == 1411
+    assert track.bitrate == 1_411_000
     assert artist_items is not None
     assert artist_items.cover_url == "yandex:cover:avatars.yandex.net/items/%%"
     assert artist_og is not None
