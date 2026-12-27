@@ -43,11 +43,13 @@ Yandex-specific: lyrics for plus-only tracks (and 404/empty responses) return `N
   have `directLink` (legacy/mock shapes) and encrypted FLAC handling keep
   working. Single-object and list `result` shapes are both accepted.
 - **Track metadata for Subsonic**: the track API omits codec/bitrate and often
-  reports `fileSize: 0`. `Track.codec`, `Track.bitrate` and `Track.file_size`
-  are filled from API fields when present, otherwise with defaults (`mp3`,
-  320 kbps, and a duration-based size estimate; FLAC/AAC get their own default
-  bitrates). Subsonic clients therefore receive non-empty `contentType`,
-  `suffix` and `bitRate`.
+  reports `fileSize: 0`. `Track.codec` and `Track.bitrate` are filled from API
+  fields when present, otherwise with defaults (`mp3`, 320 kbps; FLAC/AAC get
+  their own default bitrates), so Subsonic clients receive non-empty
+  `contentType`, `suffix` and `bitRate`. `Track.file_size` is filled only from
+  actual size sources (cached stream `Content-Length` / `Content-Range` totals
+  or nested `downloadInfo.fileSize`) and stays unset when unknown, so clients
+  are not given a wrong nominal/estimated size for Range end-seeks.
 - **Covers**: `coverUri` values like `avatars.yandex.net/get-music-content/.../%%`
   have `%%` expanded to the requested size and get an `https://` scheme/host.
   Artist `cover` objects from `/search` (`{"type", "uri", "prefix"}`) use their
