@@ -49,6 +49,7 @@ _KBPS_TO_BPS = 1000
 # are already bits per second (for example 320000).
 _BPS_BITRATE_THRESHOLD = 10_000
 _STREAM_QUALITY_CACHE_MAX_ENTRIES = 512
+_STREAM_SIZE_CACHE_MAX_ENTRIES = 512
 _CODEC_ALIASES: dict[str, str] = {"mpeg": "mp3"}
 
 # Preferred codec order for equal-bitrate ties. The bitrate target wins; the
@@ -210,6 +211,17 @@ def _content_range_span(value: str | None) -> tuple[int, int] | None:
     if end < start:
         return None
     return start, end
+
+
+def _content_range_total(value: str | None) -> int | None:
+    """Total stream length from ``Content-Range: bytes A-B/N`` or ``bytes */N``."""
+    if not value:
+        return None
+    match = re.match(r"^\s*bytes\s+(?:\d+-\d+|\*)/(\d+)\s*$", value, re.IGNORECASE)
+    if match is None:
+        return None
+    total = int(match.group(1))
+    return total if total > 0 else None
 
 
 async def _empty_iterator() -> AsyncIterator[bytes]:
@@ -481,6 +493,7 @@ class YandexProvider(MusicProvider):
         ) in (True, "true", "1")
         self._api = YandexAPI(token, client=api_client or httpx.AsyncClient(timeout=30))
         self._stream_quality: OrderedDict[str, tuple[str, int]] = OrderedDict()
+        self._stream_sizes: OrderedDict[str, int] = OrderedDict()
 
     def _remember_stream_quality(self, track_id: str, info: dict[str, Any]) -> None:
         """Remember the actually selected stream codec/bitrate (bounded cache)."""
@@ -492,6 +505,15 @@ class YandexProvider(MusicProvider):
         self._stream_quality.move_to_end(track_id)
         while len(self._stream_quality) > _STREAM_QUALITY_CACHE_MAX_ENTRIES:
             self._stream_quality.popitem(last=False)
+
+    def _remember_stream_size(self, track_id: str, size: int | None) -> None:
+        """Remember the actual stream byte length (bounded cache)."""
+        if not track_id or size is None or size <= 0:
+            return
+        self._stream_sizes[track_id] = size
+        self._stream_sizes.move_to_end(track_id)
+        while len(self._stream_sizes) > _STREAM_SIZE_CACHE_MAX_ENTRIES:
+            self._stream_sizes.popitem(last=False)
 
     async def close(self) -> None:
         """Закрыть API-клиент."""
@@ -595,8 +617,10 @@ class YandexProvider(MusicProvider):
         semantics). Explicit API metadata and the actually selected stream
         variant take precedence over nominal fallbacks; the track API omits
         codec/bitrate and often reports ``fileSize: 0``, so fill sensible
-        defaults (mp3/320000 bps, estimated size from duration) so Subsonic
-        ``contentType``/``suffix``/``bitRate`` are never null.
+        defaults (mp3/320000 bps) so Subsonic ``contentType``/``suffix``/
+        ``bitRate`` are never null. ``file_size`` is only populated from
+        actual size sources (cached stream size or nested download-info
+        metadata), never from the nominal API field or a duration estimate.
         """
         artists = raw.get("artists", [])
         if not isinstance(artists, list):
@@ -656,22 +680,30 @@ class YandexProvider(MusicProvider):
 
         codec = _canonical_codec(raw.get("codec"))
         bitrate_bps = _bitrate_bps(raw)
+        nested_file_size: int | None = None
         for nested_key in ("downloadInfo", "download_info"):
             nested = raw.get(nested_key)
             if isinstance(nested, dict):
                 codec = codec or _canonical_codec(nested.get("codec"))
                 bitrate_bps = bitrate_bps or _bitrate_bps(nested)
+                nested_file_size = (
+                    _positive_int(nested.get("fileSize"))
+                    or _positive_int(nested.get("file_size"))
+                    or _positive_int(nested.get("size"))
+                )
                 break
-        cached = self._stream_quality.get(str(raw.get("id", "")))
+        raw_id = str(raw.get("id", ""))
+        cached = self._stream_quality.get(raw_id)
         if cached is not None:
             cached_codec, cached_bitrate = cached
             codec = cached_codec or codec
             bitrate_bps = cached_bitrate or bitrate_bps
         codec = codec or _DEFAULT_TRACK_CODEC
         bitrate = bitrate_bps or _default_bitrate_bps_for_codec(codec)
-        file_size = _positive_int(raw.get("fileSize")) or _positive_int(raw.get("size"))
-        if file_size is None and duration_ms is not None:
-            file_size = duration_ms * bitrate // 8000
+        # Yandex's nominal track ``fileSize`` and duration-based estimates are
+        # not the stream length (Range end-seeks returned 416). Report only
+        # actual sizes from stream metadata/headers; unknown stays None.
+        file_size = self._stream_sizes.get(raw_id) or nested_file_size
 
         return Track(
             id=f"yandex:{raw.get('id', '')}",
@@ -1194,6 +1226,7 @@ class YandexProvider(MusicProvider):
         status_code = response.status_code
         if status_code == 416 and has_range:
             content_range = response.headers.get("content-range")
+            self._remember_stream_size(raw_id, _content_range_total(content_range))
             await response.aclose()
             handle = StreamHandle(_empty_iterator(), content_type, 0)
             handle.status_code = 416  # type: ignore[attr-defined]
@@ -1213,6 +1246,12 @@ class YandexProvider(MusicProvider):
             )
             raise PreviewStreamError(track_id)
         self._remember_stream_quality(raw_id, chosen)
+        self._remember_stream_size(
+            raw_id,
+            _positive_int(chosen.get("fileSize"))
+            or _positive_int(chosen.get("file_size"))
+            or _positive_int(chosen.get("size")),
+        )
 
         content_range = (
             response.headers.get("content-range") if status_code == 206 else None
@@ -1228,6 +1267,13 @@ class YandexProvider(MusicProvider):
             span = _content_range_span(content_range)
             if span is not None:
                 content_length = span[1] - span[0] + 1
+        actual_size = (
+            _content_range_total(content_range) if status_code == 206 else None
+        )
+        if actual_size is None and status_code == 200 and content_length is not None:
+            actual_size = content_length
+        if actual_size is not None:
+            self._remember_stream_size(raw_id, actual_size)
 
         decrypt_offset = 0
         if encrypted and status_code == 206:

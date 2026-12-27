@@ -4,6 +4,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- D-2: track metadata no longer reports the nominal track `fileSize` or a
+  duration-based size estimate as the stream size (those could exceed the actual
+  stream and made Range end-seeks return 416). `Track.file_size` is now filled
+  only from actual size sources: cached `Content-Length` / `Content-Range`
+  totals (including 416 `*/total`) from `open_stream`, or nested
+  `downloadInfo.fileSize`; when the actual size is unknown it stays `None`.
+
 ## [0.6.2] - 2026-12-25
 
 ### Added

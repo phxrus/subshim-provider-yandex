@@ -1274,6 +1274,79 @@ async def test_open_stream_range_416_reports_total_and_closes() -> None:
 
 
 @pytest.mark.asyncio
+async def test_open_stream_range_206_caches_total_size_for_metadata() -> None:
+    """D-2: a 206 Content-Range total makes metadata report the actual size."""
+
+    def stream_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            206,
+            content=b"x",
+            headers={"Content-Range": "bytes 0-0/3378185"},
+            request=request,
+        )
+
+    provider = _make_stream_provider(_make_range_transport(stream_handler))
+    try:
+        handle = await provider.open_stream(
+            "yandex:77262023", quality=Quality.HIGH, range_header="bytes=0-0"
+        )
+        chunks = [chunk async for chunk in handle]
+        track = provider._to_track(
+            {
+                "id": "77262023",
+                "title": "Kino",
+                "durationMs": 134390,
+                "fileSize": 5_375_600,
+            }
+        )
+    finally:
+        await provider.close()
+
+    assert b"".join(chunks) == b"x"
+    assert handle.content_length == 1
+    assert getattr(handle, "status_code", None) == 206
+    assert track.file_size == 3_378_185
+
+
+@pytest.mark.asyncio
+async def test_open_stream_range_416_caches_total_size_and_keeps_416() -> None:
+    """D-2: a 416 reports the actual total to later metadata without changing 416."""
+    tracking = _TrackingStream([b"ignored"])
+
+    def stream_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            416,
+            headers={"Content-Range": "bytes */3378185"},
+            stream=tracking,
+            request=request,
+        )
+
+    provider = _make_stream_provider(_make_range_transport(stream_handler))
+    try:
+        handle = await provider.open_stream(
+            "yandex:77262023",
+            quality=Quality.HIGH,
+            range_header="bytes=5000000-",
+        )
+        track = provider._to_track(
+            {
+                "id": "77262023",
+                "title": "Kino",
+                "durationMs": 134390,
+                "fileSize": 5_375_600,
+            }
+        )
+    finally:
+        await provider.close()
+
+    assert tracking.closed is True
+    assert getattr(handle, "status_code", None) == 416
+    assert getattr(handle, "content_range", None) == "bytes */3378185"
+    assert [chunk async for chunk in handle] == []
+    assert track.file_size == 3_378_185
+
+
+@pytest.mark.asyncio
 async def test_open_stream_range_encrypted_ctr_seek_matches_full_slice() -> None:
     key = b"\x11" * 16
     iv = bytes(range(16))
@@ -2289,11 +2362,11 @@ def test_to_track_fills_stream_metadata_defaults() -> None:
 
     assert track.codec == "mp3"
     assert track.bitrate == 320_000
-    assert track.file_size == 240000 * 320_000 // 8000
+    assert track.file_size is None
     assert track.cover_url == ("yandex:cover:avatars.yandex.net/get-music-content/1/%%")
 
 
-def test_to_track_preserves_explicit_metadata_and_estimates_by_codec() -> None:
+def test_to_track_preserves_explicit_metadata_and_uses_actual_size() -> None:
     provider = YandexProvider({"token": "t"})
     explicit = provider._to_track(
         {
@@ -2301,7 +2374,8 @@ def test_to_track_preserves_explicit_metadata_and_estimates_by_codec() -> None:
             "title": "Explicit",
             "codec": "flac",
             "bitrateInKbps": 1411,
-            "fileSize": 123456,
+            "fileSize": 999999,
+            "downloadInfo": {"fileSize": 123456},
             "durationMs": 1000,
         }
     )
@@ -2314,7 +2388,7 @@ def test_to_track_preserves_explicit_metadata_and_estimates_by_codec() -> None:
     assert explicit.file_size == 123456
     assert aac.codec == "aac"
     assert aac.bitrate == 192_000
-    assert aac.file_size == 100000 * 192_000 // 8000
+    assert aac.file_size is None
 
 
 @pytest.mark.parametrize(
@@ -2343,7 +2417,7 @@ def test_to_track_bitrate_units_and_codec_variants(
 
     assert track.codec == expected_codec
     assert track.bitrate == expected_bitrate
-    assert track.file_size == 100000 * expected_bitrate // 8000
+    assert track.file_size is None
     expected_lossless = 1 if expected_codec == "flac" else 0
     assert TrackQuality(bitrate=track.bitrate, codec=track.codec).rank() == (
         expected_lossless,
@@ -2358,7 +2432,7 @@ def test_to_track_uses_nested_download_info_metadata() -> None:
             "id": "1",
             "title": "T",
             "durationMs": 2000,
-            "downloadInfo": {"codec": "mp3", "bitrate": 320},
+            "downloadInfo": {"codec": "mp3", "bitrate": 320, "fileSize": 4321},
         }
     )
     explicit = provider._to_track(
@@ -2374,9 +2448,27 @@ def test_to_track_uses_nested_download_info_metadata() -> None:
     assert (track.codec, track.bitrate, track.file_size) == (
         "mp3",
         320_000,
-        2000 * 320_000 // 8000,
+        4321,
     )
     assert (explicit.codec, explicit.bitrate) == ("aac", 192_000)
+    assert explicit.file_size is None
+
+
+def test_to_track_ignores_nominal_file_size_and_duration_estimate() -> None:
+    """D-2: nominal fileSize/estimated size must not be reported as actual."""
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(
+        {
+            "id": "77262023",
+            "title": "Nominal",
+            "durationMs": 134390,
+            "fileSize": 5_375_600,
+            "codec": "mp3",
+            "bitrateInKbps": 320,
+        }
+    )
+
+    assert track.file_size is None
 
 
 @pytest.mark.asyncio
@@ -2402,7 +2494,12 @@ async def test_stream_selection_fixes_nominal_192k_to_actual_320k() -> None:
                 request=request,
             )
         streamed.append(str(request.url))
-        return httpx.Response(200, content=b"audio", request=request)
+        return httpx.Response(
+            200,
+            content=b"audio",
+            headers={"Content-Length": "5"},
+            request=request,
+        )
 
     provider = _make_stream_provider(httpx.MockTransport(handler))
     try:
@@ -2416,7 +2513,7 @@ async def test_stream_selection_fixes_nominal_192k_to_actual_320k() -> None:
 
     assert streamed == ["https://cdn.example/320.mp3"]
     assert (track.codec, track.bitrate) == ("mp3", 320_000)
-    assert track.file_size == 100000 * 320_000 // 8000
+    assert track.file_size == 5
 
 
 @pytest.mark.asyncio
@@ -2437,7 +2534,12 @@ async def test_stream_selection_records_download_info_actual_aac() -> None:
                 },
                 request=request,
             )
-        return httpx.Response(200, content=b"audio", request=request)
+        return httpx.Response(
+            200,
+            content=b"audio",
+            headers={"Content-Length": "5"},
+            request=request,
+        )
 
     provider = _make_stream_provider(httpx.MockTransport(handler))
     try:
@@ -2450,7 +2552,7 @@ async def test_stream_selection_records_download_info_actual_aac() -> None:
         await provider.close()
 
     assert (track.codec, track.bitrate) == ("aac", 192_000)
-    assert track.file_size == 1000 * 192_000 // 8000
+    assert track.file_size == 5
 
 
 def test_to_track_map_track_position_from_albums() -> None:
@@ -2756,7 +2858,8 @@ async def test_search_page_real_results_shape_and_track_metadata() -> None:
     assert track.title == "Кино"
     assert track.codec == "mp3"
     assert track.bitrate == 320_000
-    assert track.file_size == 184440 * 320_000 // 8000
+    # D-2: no nominal/estimated size is exposed before an actual stream size is known.
+    assert track.file_size is None
     assert track.cover_url == (
         "yandex:cover:avatars.yandex.net/get-music-content/"
         "2358262/d217c998.a.10252343-1/%%"
