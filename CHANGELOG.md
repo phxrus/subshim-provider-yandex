@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-27
+
 ### Fixed
 - D-2: track metadata no longer reports the nominal track `fileSize` or a
   duration-based size estimate as the stream size (those could exceed the actual
