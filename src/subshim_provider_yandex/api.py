@@ -429,6 +429,36 @@ class YandexAPI:
         self._search_cache.set(key, items)
         return items
 
+    async def get_chart_tracks(self) -> list[dict[str, Any]]:
+        """Chart tracks from ``/landing3/chart`` (``result.chart.tracks``).
+
+        Each chart entry is a TrackShort with the full track in ``track``;
+        entries that are raw track objects (mock/legacy shape) are accepted
+        too. Missing or malformed payloads yield an empty list; a 404 returns
+        [] while other API errors propagate like the rest of the provider.
+        """
+        try:
+            data = await self._request("/landing3/chart")
+        except YandexAPIError as exc:
+            if exc.code == 404:
+                return []
+            raise
+        result = data.get("result")
+        chart = result.get("chart") if isinstance(result, dict) else None
+        entries = chart.get("tracks") if isinstance(chart, dict) else None
+        if not isinstance(entries, list):
+            return []
+        tracks: list[dict[str, Any]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            nested = entry.get("track")
+            if isinstance(nested, dict):
+                tracks.append(nested)
+            elif isinstance(entry.get("artists"), list):
+                tracks.append(entry)
+        return tracks
+
     async def get_track(self, track_id: str) -> dict[str, Any] | None:
         """Получить трек по ID. result — список (один элемент), None если пусто/404."""
         try:

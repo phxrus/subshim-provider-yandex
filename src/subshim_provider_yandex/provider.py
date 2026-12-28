@@ -927,37 +927,39 @@ class YandexProvider(MusicProvider):
         )
 
     async def get_all_artists(self) -> list[Artist]:
-        """Все артисты для getIndexes из трендов Yandex (без пустого поиска).
+        """All artists for getIndexes from Yandex search trends or chart.
 
-        Пустой ``text`` в ``/search`` у Yandex даёт пустой результат, поэтому
-        базовая реализация через ``search_all("")`` не годится. Здесь берём
-        тренды через ``search_tracks("")``: уникальные первые артисты треков,
-        нормализация по ``casefold + strip``.
+        Yandex ``/search`` with empty ``text`` returns ``text-is-empty`` on
+        real accounts, so the empty-text search is only an opportunistic first
+        source; when it yields no tracks or fails, fall back to the chart
+        endpoint (``/landing3/chart``). The chart is not paginated, so the
+        depth is one chart response, capped by ``_ALL_ARTISTS_LIMIT``.
 
-        ``Artist.id`` — реальный Yandex ID артиста (``yandex:<numeric id>``) из
-        ``raw["artists"][0]["id"]``, а не имя: такой ID резолвит
-        :meth:`get_artist`, поэтому артист из getIndexes открывается. Треки без
-        числового ID артиста пропускаются — для них get_artist вернул бы None.
-
-        Глубина: одна страница ``/search`` с ``limit=_ALL_ARTISTS_LIMIT``,
-        без постраничного обхода; недоступные треки отсекаются, если не
-        ``include_unavailable``.
-
-        Пустой ``text`` передаётся напрямую через ``_request``, обходя
-        защиту от пустого запроса в ``search_tracks``: здесь пустой поиск
-        целенаправленно используется для Trends (реальный Yandex API для
-        ``text=""`` возвращает тренды/팔, а не ``text-is-empty``).
+        ``Artist.id`` is the real Yandex artist ID (``yandex:<numeric id>``)
+        from ``raw["artists"][0]["id"]`` so :meth:`get_artist` resolves it;
+        tracks without a numeric artist ID are skipped. Duplicates are
+        normalized by ``casefold + strip``; unavailable tracks are filtered
+        unless ``include_unavailable`` is enabled.
         """
-        data = await self._api._request(
-            "/search",
-            params={
-                "text": "",
-                "type": "track",
-                "page": 0,
-                "nocorrect": "true",
-            },
-        )
-        raw_items = self._api._search_items(data, "tracks", _ALL_ARTISTS_LIMIT)
+        raw_items: list[dict[str, Any]] = []
+        try:
+            data = await self._api._request(
+                "/search",
+                params={
+                    "text": "",
+                    "type": "track",
+                    "page": 0,
+                    "nocorrect": "true",
+                },
+            )
+            raw_items = self._api._search_items(data, "tracks", _ALL_ARTISTS_LIMIT)
+        except YandexAPIError:
+            logger.warning(
+                "Yandex empty-text search failed; falling back to chart",
+                exc_info=True,
+            )
+        if not raw_items:
+            raw_items = await self._api.get_chart_tracks()
 
         seen: set[str] = set()
         artists: list[Artist] = []
