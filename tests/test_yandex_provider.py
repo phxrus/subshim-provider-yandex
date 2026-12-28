@@ -586,6 +586,199 @@ async def test_get_all_artists_skips_tracks_without_artist_id() -> None:
     assert artists == []
 
 
+def _chart_entry(track: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(track["id"]),
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "track": track,
+    }
+
+
+def _chart_payload(entries: list[Any]) -> dict[str, Any]:
+    return {"result": {"chart": {"tracks": entries}}}
+
+
+def _make_chart_provider(
+    handler: Any, *, include_unavailable: bool = False
+) -> YandexProvider:
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = YandexProvider(
+        {"token": "t", "extra": {"include_unavailable": include_unavailable}},
+        api_client=client,
+    )
+    provider._api = YandexAPI("t", client=client)
+    return provider
+
+
+@pytest.mark.asyncio
+async def test_get_all_artists_falls_back_to_chart_on_text_is_empty() -> None:
+    raw_tracks = _artist_tracks(
+        ["Chart Artist", "chart artist", "Unavailable Artist", "Other Artist"],
+        unavailable={2},
+    )
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/search":
+            assert request.url.params["text"] == ""
+            return httpx.Response(
+                200, json={"result": "text-is-empty"}, request=request
+            )
+        if request.url.path == "/landing3/chart":
+            return httpx.Response(
+                200,
+                json=_chart_payload([_chart_entry(track) for track in raw_tracks]),
+                request=request,
+            )
+        return httpx.Response(
+            404,
+            json={"error": {"message": "not found", "code": 404}},
+            request=request,
+        )
+
+    provider = _make_chart_provider(handler)
+    try:
+        artists = await provider.get_all_artists()
+    finally:
+        await provider.close()
+
+    assert [a.name for a in artists] == ["Chart Artist", "Other Artist"]
+    assert [a.id for a in artists] == ["yandex:100", "yandex:103"]
+    assert paths == ["/search", "/landing3/chart"]
+
+
+@pytest.mark.asyncio
+async def test_get_all_artists_falls_back_to_chart_on_search_error() -> None:
+    raw_tracks = _artist_tracks(["Chart Artist"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search":
+            return httpx.Response(
+                400,
+                json={"error": {"message": "bad request", "code": 400}},
+                request=request,
+            )
+        if request.url.path == "/landing3/chart":
+            return httpx.Response(
+                200,
+                json=_chart_payload([_chart_entry(raw_tracks[0])]),
+                request=request,
+            )
+        return httpx.Response(
+            404,
+            json={"error": {"message": "not found", "code": 404}},
+            request=request,
+        )
+
+    provider = _make_chart_provider(handler)
+    try:
+        artists = await provider.get_all_artists()
+    finally:
+        await provider.close()
+
+    assert [a.name for a in artists] == ["Chart Artist"]
+    assert artists[0].id == "yandex:100"
+
+
+@pytest.mark.asyncio
+async def test_get_all_artists_chart_404_returns_empty() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search":
+            return httpx.Response(
+                200, json={"result": "text-is-empty"}, request=request
+            )
+        return httpx.Response(
+            404,
+            json={"error": {"message": "not found", "code": 404}},
+            request=request,
+        )
+
+    provider = _make_chart_provider(handler)
+    try:
+        assert await provider.get_all_artists() == []
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_all_artists_chart_401_raises() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search":
+            return httpx.Response(
+                200, json={"result": "text-is-empty"}, request=request
+            )
+        return httpx.Response(
+            401,
+            json={"error": {"message": "unauthorized", "code": 401}},
+            request=request,
+        )
+
+    provider = _make_chart_provider(handler)
+    try:
+        with pytest.raises(YandexAPIError) as exc_info:
+            await provider.get_all_artists()
+    finally:
+        await provider.close()
+
+    assert exc_info.value.code == 401
+
+
+@pytest.mark.asyncio
+async def test_get_all_artists_malformed_chart_payload_keeps_valid_entries() -> None:
+    valid_track = _artist_tracks(["Valid Artist"])[0]
+    entries: list[Any] = [
+        "not-a-dict",
+        {"id": "1"},
+        {"track": "not-a-dict"},
+        {"track": {"artists": "not-a-list"}},
+        {"track": {"id": 1, "artists": [{"name": "No Id"}]}},
+        _chart_entry(valid_track),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search":
+            return httpx.Response(
+                200, json={"result": "text-is-empty"}, request=request
+            )
+        return httpx.Response(200, json=_chart_payload(entries), request=request)
+
+    provider = _make_chart_provider(handler)
+    try:
+        artists = await provider.get_all_artists()
+    finally:
+        await provider.close()
+
+    assert [a.name for a in artists] == ["Valid Artist"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"result": "text-is-empty"},
+        {"result": {"chart": None}},
+        {"result": {"chart": {"tracks": "not-a-list"}}},
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_all_artists_malformed_chart_shapes_return_empty(
+    payload: dict[str, Any],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search":
+            return httpx.Response(
+                200, json={"result": "text-is-empty"}, request=request
+            )
+        return httpx.Response(200, json=payload, request=request)
+
+    provider = _make_chart_provider(handler)
+    try:
+        assert await provider.get_all_artists() == []
+    finally:
+        await provider.close()
+
+
 @pytest.mark.asyncio
 async def test_get_artist_resolves_id_from_get_all_artists() -> None:
     """Каждый артист из getIndexes открывается через get_artist (не None)."""

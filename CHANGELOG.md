@@ -4,6 +4,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- `get_all_artists()` now falls back to `/landing3/chart` when empty-text
+  `/search` returns `text-is-empty` (or fails), so `getArtists`/`getAlbumArtists`
+  return Yandex artists instead of an empty index (#54).
+
 ## [0.6.3] - 2026-12-27
 
 ### Fixed
