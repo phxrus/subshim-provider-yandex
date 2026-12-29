@@ -1497,36 +1497,80 @@ class YandexProvider(MusicProvider):
             entries=entries,
         )
 
-    async def get_playlists(self) -> list[Playlist]:
-        """Плейлисты пользователя, навешанные на аккаунт."""
-        uid = await self._api.get_account_uid()
-        if uid is None:
+    async def _personal_playlists(self) -> list[tuple[str, str]]:
+        """Personal playlists from the landing3 ``personal-playlists`` block.
+
+        Returns ``(playlist_id, title)`` pairs with the Yandex ``<uid>:<kind>``
+        id. A landing request failure degrades to an empty list with a
+        ``yandex_personal_playlists_failed`` warning.
+        """
+        try:
+            entities = await self._landing_entities(
+                "personal-playlists", "personal-playlists"
+            )
+        except Exception as exc:
+            logger.warning("yandex_personal_playlists_failed: %s", exc)
             return []
-        raw_list = await self._api.get_playlists(uid)
-        playlists: list[Playlist] = []
-        for raw in raw_list:
-            if not isinstance(raw, dict):
+        personal: list[tuple[str, str]] = []
+        for entity in entities:
+            entity_data = entity.get("data")
+            payload = entity_data.get("data") if isinstance(entity_data, dict) else None
+            if not isinstance(payload, dict):
                 continue
-            created, changed = self._playlist_timestamps(raw)
-            external_id = self._playlist_external_id(raw, uid)
+            uid = payload.get("uid")
+            kind = payload.get("kind")
+            title = payload.get("title")
+            if uid and kind and title:
+                personal.append((f"{uid}:{kind}", str(title)))
+        return personal
+
+    async def get_playlists(self) -> list[Playlist]:
+        """Account playlists plus landing3 personal playlists (deduplicated)."""
+        playlists: list[Playlist] = []
+        uid = await self._api.get_account_uid()
+        if uid is not None:
+            raw_list = await self._api.get_playlists(uid)
+            for raw in raw_list:
+                if not isinstance(raw, dict):
+                    continue
+                created, changed = self._playlist_timestamps(raw)
+                external_id = self._playlist_external_id(raw, uid)
+                playlists.append(
+                    Playlist(
+                        id=f"{self.id}:{external_id}",
+                        provider=self.id,
+                        name=raw.get("title", ""),
+                        comment=raw.get("description"),
+                        owner=self._playlist_owner_uid(raw, uid),
+                        public=self._playlist_is_public(raw),
+                        song_count=int(raw.get("trackCount") or 0),
+                        duration_seconds=int(raw.get("durationMs", 0)) // 1000
+                        if raw.get("durationMs")
+                        else 0,
+                        created=created,
+                        changed=changed,
+                        cover_url=self._playlist_cover_url(raw),
+                        entries=[],
+                    )
+                )
+        known = {playlist.id for playlist in playlists}
+        for personal_id, title in await self._personal_playlists():
+            full_id = f"{self.id}:{personal_id}"
+            if full_id in known:
+                continue
             playlists.append(
                 Playlist(
-                    id=f"{self.id}:{external_id}",
+                    id=full_id,
                     provider=self.id,
-                    name=raw.get("title", ""),
-                    comment=raw.get("description"),
-                    owner=self._playlist_owner_uid(raw, uid),
-                    public=self._playlist_is_public(raw),
-                    song_count=int(raw.get("trackCount") or 0),
-                    duration_seconds=int(raw.get("durationMs", 0)) // 1000
-                    if raw.get("durationMs")
-                    else 0,
-                    created=created,
-                    changed=changed,
-                    cover_url=self._playlist_cover_url(raw),
+                    name=title,
+                    owner=personal_id.split(":", 1)[0],
+                    public=False,
+                    song_count=0,
+                    duration_seconds=0,
                     entries=[],
                 )
             )
+            known.add(full_id)
         return playlists
 
     async def get_playlist(self, playlist_id: str) -> Playlist | None:
@@ -1626,3 +1670,258 @@ class YandexProvider(MusicProvider):
                 LyricsLine(text=line.text, start=line.start_ms) for line in result.lines
             ],
         )
+
+    async def _landing_entities(
+        self, blocks: str, block_type: str
+    ) -> list[dict[str, Any]]:
+        """Entities of one landing3 block type."""
+        data = await self._api._request("/landing3", params={"blocks": blocks})
+        result = data.get("result")
+        blocks_raw = result.get("blocks") if isinstance(result, dict) else None
+        entities: list[dict[str, Any]] = []
+        if not isinstance(blocks_raw, list):
+            return entities
+        for block in blocks_raw:
+            if not isinstance(block, dict) or block.get("type") != block_type:
+                continue
+            block_entities = block.get("entities")
+            if isinstance(block_entities, list):
+                entities.extend(
+                    entity for entity in block_entities if isinstance(entity, dict)
+                )
+        return entities
+
+    async def _rotor_station_tracks(self, station: str) -> list[Track]:
+        """Tracks of a rotor station (for example ``user:onyourwave``)."""
+        data = await self._api._request(
+            f"/rotor/station/{station}/tracks", params={"settings2": "true"}
+        )
+        result = data.get("result")
+        sequence = result.get("sequence") if isinstance(result, dict) else None
+        tracks: list[Track] = []
+        if not isinstance(sequence, list):
+            return tracks
+        for item in sequence:
+            raw = item.get("track") if isinstance(item, dict) else None
+            if isinstance(raw, dict):
+                tracks.append(self._to_track(raw))
+        return tracks
+
+    async def _history_tracks(self, limit: int = 50) -> list[Track]:
+        """Listening history tracks, deduplicated by track id and capped."""
+        data = await self._api._request(
+            "/music-history", params={"fullModelsCount": limit, "page": 0}
+        )
+        result = data.get("result")
+        tabs = result.get("historyTabs") if isinstance(result, dict) else None
+        tracks: list[Track] = []
+        seen: set[str] = set()
+        if not isinstance(tabs, list):
+            return tracks
+        for tab in tabs:
+            if not isinstance(tab, dict):
+                continue
+            items = tab.get("items")
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                item_tracks = item.get("tracks")
+                if not isinstance(item_tracks, list):
+                    continue
+                for entry in item_tracks:
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_data = entry.get("data")
+                    raw = (
+                        entry_data.get("fullModel")
+                        if isinstance(entry_data, dict)
+                        else None
+                    )
+                    if not isinstance(raw, dict):
+                        continue
+                    track_id = str(raw.get("id") or "")
+                    if not track_id or track_id in seen:
+                        continue
+                    seen.add(track_id)
+                    tracks.append(self._to_track(raw))
+                    if len(tracks) >= limit:
+                        return tracks
+        return tracks
+
+    async def get_folder(self, node_id: str) -> dict[str, Any] | None:
+        """Virtual Yandex Music folder tree for core ``getMusicDirectory``.
+
+        Returns ``{"name", "folders": [{"id", "name"}], "tracks", "albums"}``
+        or None for an unknown node.
+        """
+        node = (node_id or "").strip()
+        if node in ("", "root"):
+            return {
+                "name": "Yandex Music",
+                "folders": [
+                    {"id": "waves", "name": "Мои волны"},
+                    {"id": "catalog", "name": "Каталог музыки"},
+                    {"id": "collection", "name": "Коллекция"},
+                    {"id": "pinned", "name": "Закреплённое"},
+                    {"id": "history", "name": "История прослушиваний"},
+                ],
+                "tracks": [],
+                "albums": [],
+            }
+        if node == "waves":
+            folders: list[dict[str, str]] = [
+                {"id": "wave:user:onyourwave", "name": "Моя волна"}
+            ]
+            try:
+                data = await self._api._request("/rotor/stations/list")
+                stations = data.get("result")
+                entries = stations if isinstance(stations, list) else []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    station = entry.get("station")
+                    if not isinstance(station, dict):
+                        continue
+                    station_id = station.get("id")
+                    if not isinstance(station_id, dict):
+                        continue
+                    if station_id.get("type") != "user":
+                        continue
+                    tag = station_id.get("tag")
+                    if not isinstance(tag, str) or not tag or tag == "onyourwave":
+                        continue
+                    folders.append(
+                        {
+                            "id": f"wave:user:{tag}",
+                            "name": str(station.get("name") or tag),
+                        }
+                    )
+            except Exception as exc:
+                logger.warning("yandex_stations_list_failed: %s", exc)
+            return {
+                "name": "Мои волны",
+                "folders": folders,
+                "tracks": [],
+                "albums": [],
+            }
+        if node.startswith("wave:"):
+            return {
+                "name": "Волна",
+                "folders": [],
+                "tracks": await self._rotor_station_tracks(node[5:]),
+                "albums": [],
+            }
+        if node == "catalog":
+            return {
+                "name": "Каталог музыки",
+                "folders": [
+                    {"id": "catalog:new-releases", "name": "Новые релизы"},
+                    {"id": "catalog:new-playlists", "name": "Популярные плейлисты"},
+                    {"id": "catalog:chart", "name": "Чарт"},
+                ],
+                "tracks": [],
+                "albums": [],
+            }
+        if node == "catalog:chart":
+            chart_tracks: list[Track] = []
+            for entity in await self._landing_entities("chart", "chart"):
+                entity_data = entity.get("data")
+                raw = (
+                    entity_data.get("track") if isinstance(entity_data, dict) else None
+                )
+                if isinstance(raw, dict):
+                    chart_tracks.append(self._to_track(raw))
+            return {
+                "name": "Чарт",
+                "folders": [],
+                "tracks": chart_tracks,
+                "albums": [],
+            }
+        if node == "catalog:new-releases":
+            albums: list[Album] = []
+            entities = await self._landing_entities("new-releases", "new-releases")
+            for entity in entities[:20]:
+                entity_data = entity.get("data")
+                raw_id = (
+                    entity_data.get("id") if isinstance(entity_data, dict) else None
+                )
+                if not raw_id:
+                    continue
+                try:
+                    raw = await self._api.get_album(str(raw_id))
+                except Exception as exc:
+                    logger.warning(
+                        "yandex_new_release_album_failed: album=%s error=%s",
+                        raw_id,
+                        exc,
+                    )
+                    continue
+                if raw:
+                    albums.append(self._to_album(raw))
+            return {
+                "name": "Новые релизы",
+                "folders": [],
+                "tracks": [],
+                "albums": albums,
+            }
+        if node == "catalog:new-playlists":
+            playlist_folders: list[dict[str, str]] = []
+            entities = await self._landing_entities("new-playlists", "new-playlists")
+            for entity in entities:
+                entity_data = entity.get("data")
+                if not isinstance(entity_data, dict):
+                    continue
+                owner = entity_data.get("owner")
+                uid = (
+                    owner.get("uid") if isinstance(owner, dict) else None
+                ) or entity_data.get("uid")
+                kind = entity_data.get("kind")
+                title = entity_data.get("title") or entity_data.get("name")
+                if uid and kind and title:
+                    playlist_folders.append(
+                        {"id": f"pl:{uid}:{kind}", "name": str(title)}
+                    )
+            return {
+                "name": "Популярные плейлисты",
+                "folders": playlist_folders,
+                "tracks": [],
+                "albums": [],
+            }
+        if node == "collection":
+            collection_folders: list[dict[str, str]] = []
+            for existing in await self.get_playlists():
+                pid = existing.id.removeprefix(f"{self.id}:")
+                collection_folders.append({"id": f"pl:{pid}", "name": existing.name})
+            return {
+                "name": "Коллекция",
+                "folders": collection_folders,
+                "tracks": [],
+                "albums": [],
+            }
+        if node.startswith("pl:"):
+            playlist = await self.get_playlist(node[3:])
+            if playlist is None:
+                return None
+            return {
+                "name": playlist.name or "Плейлист",
+                "folders": [],
+                "tracks": list(playlist.entries),
+                "albums": [],
+            }
+        if node == "pinned":
+            return {
+                "name": "Закреплённое",
+                "folders": [],
+                "tracks": list(await self.get_starred()),
+                "albums": [],
+            }
+        if node == "history":
+            return {
+                "name": "История прослушиваний",
+                "folders": [],
+                "tracks": await self._history_tracks(),
+                "albums": [],
+            }
+        return None
