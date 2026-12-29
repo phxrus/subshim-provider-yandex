@@ -4,6 +4,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-29
+
+### Added
+- Virtual Yandex Music folders via `get_folder` (`getMusicDirectory`): a tree
+  with waves (My Wave and user stations), catalog (new releases, popular
+  playlists, chart), collection, pinned (liked tracks), and listening history;
+  playlist folders resolve to their tracks (#56).
+- Personal playlists from the `/landing3` `personal-playlists` block are merged
+  into `get_playlists()` and deduplicated against account playlists; a landing
+  request failure degrades to account playlists with a warning (#56).
+
 ## [0.6.4] - 2026-12-29
 
 ### Fixed
