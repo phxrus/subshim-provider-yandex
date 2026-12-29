@@ -3633,3 +3633,562 @@ async def test_get_similar_songs_adr_0028_native_even_when_empty() -> None:
     # Native path: the provider is called directly and its ``[]`` is returned
     # verbatim (never converted into a relay).
     assert tracks == []
+
+
+PERSONAL_LANDING_RAW = {
+    "result": {
+        "blocks": [
+            {
+                "type": "personal-playlists",
+                "entities": [
+                    {
+                        "data": {
+                            "data": {
+                                "uid": 12345,
+                                "kind": 7,
+                                "title": "Duplicate of account playlist",
+                            }
+                        }
+                    },
+                    {
+                        "data": {
+                            "data": {
+                                "uid": 12345,
+                                "kind": 100,
+                                "title": "Плейлист дня",
+                            }
+                        }
+                    },
+                    {
+                        "data": {
+                            "data": {
+                                "uid": 12345,
+                                "kind": 100,
+                                "title": "Duplicate personal playlist",
+                            }
+                        }
+                    },
+                    {"data": {"data": {"uid": 12345, "kind": 101}}},
+                ],
+            },
+            {
+                "type": "other",
+                "entities": [
+                    {"data": {"data": {"uid": 1, "kind": 2, "title": "Ignored"}}}
+                ],
+            },
+        ]
+    }
+}
+
+
+@pytest.mark.asyncio
+async def test_get_playlists_merges_personal_and_deduplicates() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        path = request.url.path
+        if path == "/account/status":
+            return httpx.Response(
+                200,
+                json={"result": {"account": {"uid": 12345}}},
+                request=request,
+            )
+        if path == "/users/12345/playlists/list":
+            return httpx.Response(
+                200, json={"result": ACTUAL_LIST_RAW}, request=request
+            )
+        if path == "/landing3":
+            return httpx.Response(200, json=PERSONAL_LANDING_RAW, request=request)
+        return httpx.Response(
+            404,
+            json={"error": {"message": "not found", "code": 404}},
+            request=request,
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        playlists = await provider.get_playlists()
+    finally:
+        await provider.close()
+
+    assert [p.id for p in playlists] == [
+        "yandex:12345:7",
+        "yandex:12345:8",
+        "yandex:12345:100",
+    ]
+    personal = playlists[2]
+    assert personal.provider == "yandex"
+    assert personal.name == "Плейлист дня"
+    assert personal.owner == "12345"
+    assert personal.public is False
+    assert personal.song_count == 0
+    assert personal.duration_seconds == 0
+    assert personal.entries == []
+    landing_requests = [r for r in requests if r.url.path == "/landing3"]
+    assert len(landing_requests) == 1
+    assert landing_requests[0].url.params.get("blocks") == "personal-playlists"
+
+
+@pytest.mark.asyncio
+async def test_get_playlists_personal_error_keeps_existing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="subshim_provider_yandex.provider")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/account/status":
+            return httpx.Response(
+                200,
+                json={"result": {"account": {"uid": 12345}}},
+                request=request,
+            )
+        if path == "/users/12345/playlists/list":
+            return httpx.Response(
+                200, json={"result": ACTUAL_LIST_RAW}, request=request
+            )
+        return httpx.Response(
+            404,
+            json={"error": {"message": "not found", "code": 404}},
+            request=request,
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        playlists = await provider.get_playlists()
+    finally:
+        await provider.close()
+
+    assert [p.id for p in playlists] == ["yandex:12345:7", "yandex:12345:8"]
+    assert "yandex_personal_playlists_failed" in caplog.text
+
+
+def _make_folder_transport(
+    routes: dict[tuple[str, str | None], dict[str, Any]],
+    requests: list[httpx.Request] | None = None,
+) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if requests is not None:
+            requests.append(request)
+        path = request.url.path
+        body = routes.get((path, request.url.params.get("blocks")))
+        if body is None:
+            body = routes.get((path, None))
+        if body is None:
+            return httpx.Response(
+                404,
+                json={"error": {"message": "not found", "code": 404}},
+                request=request,
+            )
+        return httpx.Response(200, json=body, request=request)
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node", ["root", "", "  "])
+async def test_get_folder_root_returns_virtual_tree(node: str) -> None:
+    provider = _make_provider(_make_multi_transport({}), include_unavailable=False)
+    try:
+        folder = await provider.get_folder(node)
+    finally:
+        await provider.close()
+
+    assert folder is not None
+    assert folder["name"] == "Yandex Music"
+    assert [f["id"] for f in folder["folders"]] == [
+        "waves",
+        "catalog",
+        "collection",
+        "pinned",
+        "history",
+    ]
+    assert folder["tracks"] == []
+    assert folder["albums"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_folder_waves_lists_wave_and_user_stations() -> None:
+    requests: list[httpx.Request] = []
+    transport = _make_folder_transport(
+        {
+            ("/rotor/stations/list", None): {
+                "result": [
+                    {
+                        "station": {
+                            "id": {"type": "user", "tag": "onyourwave"},
+                            "name": "Default wave",
+                        }
+                    },
+                    {
+                        "station": {
+                            "id": {"type": "user", "tag": "road"},
+                            "name": "Road",
+                        }
+                    },
+                    {
+                        "station": {
+                            "id": {"type": "artist", "tag": "artist1"},
+                            "name": "Artist station",
+                        }
+                    },
+                    {
+                        "station": {
+                            "id": {"type": "user", "tag": ""},
+                            "name": "No tag",
+                        }
+                    },
+                ]
+            }
+        },
+        requests,
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        folder = await provider.get_folder("waves")
+    finally:
+        await provider.close()
+
+    assert folder is not None
+    assert folder["name"] == "Мои волны"
+    assert folder["folders"] == [
+        {"id": "wave:user:onyourwave", "name": "Моя волна"},
+        {"id": "wave:user:road", "name": "Road"},
+    ]
+    assert folder["tracks"] == []
+    assert folder["albums"] == []
+    assert any(r.url.path == "/rotor/stations/list" for r in requests)
+
+
+@pytest.mark.asyncio
+async def test_get_folder_waves_degrades_when_stations_fail(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger="subshim_provider_yandex.provider")
+    provider = _make_provider(_make_multi_transport({}), include_unavailable=False)
+    try:
+        folder = await provider.get_folder("waves")
+    finally:
+        await provider.close()
+
+    assert folder is not None
+    assert folder["folders"] == [{"id": "wave:user:onyourwave", "name": "Моя волна"}]
+    assert "yandex_stations_list_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_get_folder_wave_returns_rotor_station_tracks() -> None:
+    requests: list[httpx.Request] = []
+    transport = _make_folder_transport(
+        {
+            ("/rotor/station/user:onyourwave/tracks", None): {
+                "result": {
+                    "sequence": [
+                        {"track": RAW_TRACKS[0]},
+                        {"track": RAW_TRACKS[2]},
+                        {"track": None},
+                        "junk",
+                    ]
+                }
+            }
+        },
+        requests,
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        folder = await provider.get_folder("wave:user:onyourwave")
+    finally:
+        await provider.close()
+
+    assert folder is not None
+    assert folder["name"] == "Волна"
+    assert [t.id for t in folder["tracks"]] == ["yandex:1", "yandex:3"]
+    assert folder["folders"] == []
+    assert folder["albums"] == []
+    track_requests = [
+        r for r in requests if r.url.path == "/rotor/station/user:onyourwave/tracks"
+    ]
+    assert len(track_requests) == 1
+    assert track_requests[0].url.params.get("settings2") == "true"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node", ["pl:12345:7", "pl:7"])
+async def test_get_folder_playlist_returns_tracks(node: str) -> None:
+    provider = _make_provider(
+        _make_actual_playlist_transport(), include_unavailable=False
+    )
+    try:
+        folder = await provider.get_folder(node)
+    finally:
+        await provider.close()
+
+    assert folder is not None
+    assert folder["name"] == "Actual Playlist"
+    assert [t.id for t in folder["tracks"]] == ["yandex:1"]
+    assert folder["folders"] == []
+    assert folder["albums"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_folder_playlist_missing_returns_none() -> None:
+    provider = _make_provider(
+        _make_actual_playlist_transport(), include_unavailable=False
+    )
+    try:
+        assert await provider.get_folder("pl:12345:99") is None
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_get_folder_pinned_returns_starred() -> None:
+    provider = _make_provider(_make_fav_transport(), include_unavailable=False)
+    try:
+        folder = await provider.get_folder("pinned")
+    finally:
+        await provider.close()
+
+    assert folder is not None
+    assert folder["name"] == "Закреплённое"
+    assert [t.id for t in folder["tracks"]] == ["yandex:1", "yandex:3"]
+    assert folder["folders"] == []
+    assert folder["albums"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_folder_history_deduplicates_and_caps_at_50() -> None:
+    requests: list[httpx.Request] = []
+
+    def history_entry(track_id: str) -> dict[str, Any]:
+        return {
+            "data": {
+                "fullModel": {
+                    "id": track_id,
+                    "title": f"History {track_id}",
+                    "artists": [{"id": "a1", "name": "Artist One"}],
+                    "albums": [],
+                    "durationMs": 120000,
+                }
+            }
+        }
+
+    track_entries = [history_entry("1"), history_entry("1")] + [
+        history_entry(str(index)) for index in range(2, 56)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "historyTabs": [
+                        {"items": [{"tracks": track_entries}, "junk"]},
+                    ]
+                }
+            },
+            request=request,
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        folder = await provider.get_folder("history")
+    finally:
+        await provider.close()
+
+    assert folder is not None
+    assert folder["name"] == "История прослушиваний"
+    assert len(folder["tracks"]) == 50
+    ids = [t.id for t in folder["tracks"]]
+    assert len(set(ids)) == 50
+    assert ids[:3] == ["yandex:1", "yandex:2", "yandex:3"]
+    assert folder["folders"] == []
+    assert folder["albums"] == []
+    assert len(requests) == 1
+    assert requests[0].url.path == "/music-history"
+    assert requests[0].url.params.get("fullModelsCount") == "50"
+    assert requests[0].url.params.get("page") == "0"
+
+
+@pytest.mark.asyncio
+async def test_get_folder_catalog_lists_sections() -> None:
+    provider = _make_provider(_make_multi_transport({}), include_unavailable=False)
+    try:
+        folder = await provider.get_folder("catalog")
+    finally:
+        await provider.close()
+
+    assert folder is not None
+    assert folder["name"] == "Каталог музыки"
+    assert folder["folders"] == [
+        {"id": "catalog:new-releases", "name": "Новые релизы"},
+        {"id": "catalog:new-playlists", "name": "Популярные плейлисты"},
+        {"id": "catalog:chart", "name": "Чарт"},
+    ]
+    assert folder["tracks"] == []
+    assert folder["albums"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_folder_catalog_chart_returns_tracks() -> None:
+    transport = _make_folder_transport(
+        {
+            ("/landing3", "chart"): {
+                "result": {
+                    "blocks": [
+                        {
+                            "type": "chart",
+                            "entities": [
+                                {"data": {"track": RAW_TRACKS[0]}},
+                                {"data": {"track": RAW_TRACKS[2]}},
+                            ],
+                        }
+                    ]
+                }
+            }
+        }
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        folder = await provider.get_folder("catalog:chart")
+    finally:
+        await provider.close()
+
+    assert folder is not None
+    assert folder["name"] == "Чарт"
+    assert [t.id for t in folder["tracks"]] == ["yandex:1", "yandex:3"]
+    assert folder["folders"] == []
+    assert folder["albums"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_folder_catalog_new_releases_skips_missing_albums() -> None:
+    transport = _make_folder_transport(
+        {
+            ("/landing3", "new-releases"): {
+                "result": {
+                    "blocks": [
+                        {
+                            "type": "new-releases",
+                            "entities": [
+                                {"data": {"id": "al1"}},
+                                {"data": {"id": "missing"}},
+                                {"data": {}},
+                            ],
+                        }
+                    ]
+                }
+            },
+            ("/albums/al1/with-tracks", None): {"result": ALBUM},
+        }
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        folder = await provider.get_folder("catalog:new-releases")
+    finally:
+        await provider.close()
+
+    assert folder is not None
+    assert folder["name"] == "Новые релизы"
+    assert [a.id for a in folder["albums"]] == ["yandex:al1"]
+    assert folder["folders"] == []
+    assert folder["tracks"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_folder_catalog_new_playlists_lists_folders() -> None:
+    transport = _make_folder_transport(
+        {
+            ("/landing3", "new-playlists"): {
+                "result": {
+                    "blocks": [
+                        {
+                            "type": "new-playlists",
+                            "entities": [
+                                {
+                                    "data": {
+                                        "owner": {"uid": 12345},
+                                        "kind": 7,
+                                        "title": "Mix",
+                                    }
+                                },
+                                {
+                                    "data": {
+                                        "uid": 12345,
+                                        "kind": 8,
+                                        "name": "Named Mix",
+                                    }
+                                },
+                                {"data": {"uid": 12345, "kind": 9}},
+                                {"data": {"uid": 12345, "title": "No kind"}},
+                            ],
+                        }
+                    ]
+                }
+            }
+        }
+    )
+    provider = _make_provider(transport, include_unavailable=False)
+    try:
+        folder = await provider.get_folder("catalog:new-playlists")
+    finally:
+        await provider.close()
+
+    assert folder is not None
+    assert folder["name"] == "Популярные плейлисты"
+    assert folder["folders"] == [
+        {"id": "pl:12345:7", "name": "Mix"},
+        {"id": "pl:12345:8", "name": "Named Mix"},
+    ]
+    assert folder["tracks"] == []
+    assert folder["albums"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_folder_collection_lists_playlists() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/account/status":
+            return httpx.Response(
+                200,
+                json={"result": {"account": {"uid": 12345}}},
+                request=request,
+            )
+        if path == "/users/12345/playlists/list":
+            return httpx.Response(
+                200, json={"result": ACTUAL_LIST_RAW}, request=request
+            )
+        if path == "/landing3":
+            return httpx.Response(200, json={"result": {"blocks": []}}, request=request)
+        return httpx.Response(
+            404,
+            json={"error": {"message": "not found", "code": 404}},
+            request=request,
+        )
+
+    provider = _make_provider(httpx.MockTransport(handler), include_unavailable=False)
+    try:
+        folder = await provider.get_folder("collection")
+    finally:
+        await provider.close()
+
+    assert folder is not None
+    assert folder["name"] == "Коллекция"
+    assert folder["folders"] == [
+        {"id": "pl:12345:7", "name": "Actual Playlist"},
+        {"id": "pl:12345:8", "name": "Empty"},
+    ]
+    assert folder["tracks"] == []
+    assert folder["albums"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_folder_unknown_node_returns_none() -> None:
+    provider = _make_provider(_make_multi_transport({}), include_unavailable=False)
+    try:
+        assert await provider.get_folder("unknown") is None
+    finally:
+        await provider.close()
