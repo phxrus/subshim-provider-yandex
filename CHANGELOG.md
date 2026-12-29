@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-29
+
 ### Fixed
 - `get_all_artists()` now falls back to `/landing3/chart` when empty-text
   `/search` returns `text-is-empty` (or fails), so `getArtists`/`getAlbumArtists`
