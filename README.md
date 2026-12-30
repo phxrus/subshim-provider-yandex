@@ -50,6 +50,11 @@ Yandex-specific: lyrics for plus-only tracks (and 404/empty responses) return `N
   actual size sources (cached stream `Content-Length` / `Content-Range` totals
   or nested `downloadInfo.fileSize`) and stays unset when unknown, so clients
   are not given a wrong nominal/estimated size for Range end-seeks.
+- **Audiocourses/podcast episodes**: Yandex may return `artists: []` on the
+  track and its album. Track/album/playlist/search mappers therefore resolve
+  `artist` and `album_artist` as track artists → album artists → album title →
+  label name → `Unknown Artist`; `artist_id` is populated only from an actual
+  numeric Yandex artist ID and is never synthesized.
 - **Covers**: `coverUri` values like `avatars.yandex.net/get-music-content/.../%%`
   have `%%` expanded to the requested size and get an `https://` scheme/host.
   Artist `cover` objects from `/search` (`{"type", "uri", "prefix"}`) use their

@@ -4192,3 +4192,217 @@ async def test_get_folder_unknown_node_returns_none() -> None:
         assert await provider.get_folder("unknown") is None
     finally:
         await provider.close()
+
+
+# Raw shape observed for Yandex audiocourse/podcast items (track 66853678):
+# track and album both have artists: [], authors are not exposed as a
+# dedicated entity; album title/label describe the course.
+AUDIOCOURSE_TRACK = {
+    "id": "66853678",
+    "title": "Урок 1 — Настроиться на продуктивный день утром",
+    "type": "podcast-episode",
+    "artists": [],
+    "albums": [
+        {
+            "id": 10935633,
+            "title": "Увеличение продуктивности",
+            "type": "podcast",
+            "metaType": "podcast",
+            "artists": [],
+            "labels": [{"id": 2615544, "name": "Яндекс Музыка"}],
+            "shortDescription": "Курс медитаций для концентрации от FITMOST",
+        }
+    ],
+    "durationMs": 551480,
+}
+
+
+def test_to_track_audiocourse_fallback_artist_non_empty() -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(AUDIOCOURSE_TRACK)
+    assert track.artist == "Увеличение продуктивности"
+    assert track.artist_id is None
+    assert track.album_artist == "Увеличение продуктивности"
+
+
+def test_to_track_uses_album_artists_when_track_artists_empty() -> None:
+    raw = {
+        "id": "900",
+        "title": "Chapter 1",
+        "artists": [],
+        "albums": [
+            {
+                "id": 800,
+                "title": "Sample Audiobook",
+                "type": "audiobook",
+                "metaType": "podcast",
+                "artists": [
+                    {"id": 81, "name": "Book Author"},
+                    {"id": 82, "name": "Co-Author"},
+                ],
+            }
+        ],
+    }
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(raw)
+    assert track.artist == "Book Author, Co-Author"
+    assert track.artist_id == "81"
+    assert track.album_artist == "Book Author, Co-Author"
+
+
+def test_to_track_missing_artists_without_metadata_uses_unknown_artist() -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track({"id": "1", "title": "Mystery"})
+    assert track.artist == "Unknown Artist"
+    assert track.artist_id is None
+    assert track.album_artist == "Unknown Artist"
+
+
+@pytest.mark.asyncio
+async def test_get_track_audiocourse_artist_not_empty() -> None:
+    transport = _make_transport({"result": [AUDIOCOURSE_TRACK]})
+    provider = _make_provider(transport)
+    try:
+        track = await provider.get_track("yandex:66853678")
+    finally:
+        await provider.close()
+
+    assert track is not None
+    assert track.artist == "Увеличение продуктивности"
+    assert track.artist_id is None
+
+
+@pytest.mark.asyncio
+async def test_get_album_audiocourse_propagates_artist_to_tracks() -> None:
+    raw_album = {
+        "id": 10935633,
+        "title": "Увеличение продуктивности",
+        "type": "podcast",
+        "metaType": "podcast",
+        "artists": [],
+        "labels": [{"id": 2615544, "name": "Яндекс Музыка"}],
+        "trackCount": 1,
+        "volumes": [
+            [
+                {
+                    "id": "66853678",
+                    "title": "Урок 1",
+                    "type": "podcast-episode",
+                    "artists": [],
+                    "albums": [],
+                    "durationMs": 551480,
+                }
+            ]
+        ],
+    }
+    provider = _make_provider(_make_transport({"result": raw_album}))
+    try:
+        album = await provider.get_album("yandex:10935633")
+    finally:
+        await provider.close()
+
+    assert album is not None
+    assert album.artist == "Увеличение продуктивности"
+    assert album.artist_id is None
+    assert len(album.tracks) == 1
+    assert album.tracks[0].artist == "Увеличение продуктивности"
+    assert album.tracks[0].artist_id is None
+
+
+@pytest.mark.asyncio
+async def test_get_album_propagates_album_artist_id_to_artistless_tracks() -> None:
+    raw_album = {
+        "id": 800,
+        "title": "Sample Audiobook",
+        "type": "audiobook",
+        "artists": [{"id": 81, "name": "Book Author"}],
+        "trackCount": 1,
+        "volumes": [
+            [
+                {
+                    "id": "900",
+                    "title": "Chapter 1",
+                    "artists": [],
+                    "albums": [],
+                }
+            ]
+        ],
+    }
+    provider = _make_provider(_make_transport({"result": raw_album}))
+    try:
+        album = await provider.get_album("yandex:800")
+    finally:
+        await provider.close()
+
+    assert album is not None
+    assert album.artist == "Book Author"
+    assert album.artist_id == "yandex:81"
+    assert album.tracks[0].artist == "Book Author"
+    assert album.tracks[0].artist_id == "81"
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_audiocourse_track_artist_not_empty() -> None:
+    raw_playlist = {
+        "id": "pl1",
+        "title": "Courses",
+        "trackCount": 1,
+        "owner": {"uid": 12345},
+        "tracks": [AUDIOCOURSE_TRACK],
+    }
+    transport = _make_multi_transport(
+        {"/playlists/pl1/with-tracks": {"result": raw_playlist}}
+    )
+    provider = _make_provider(transport)
+    try:
+        playlist = await provider.get_playlist("pl1")
+    finally:
+        await provider.close()
+
+    assert playlist is not None
+    assert playlist.entries[0].artist == "Увеличение продуктивности"
+    assert playlist.entries[0].artist_id is None
+
+
+@pytest.mark.asyncio
+async def test_search_all_and_search_page_audiocourse_artists_not_empty() -> None:
+    transport = _make_transport({"result": {"tracks": {"items": [AUDIOCOURSE_TRACK]}}})
+    provider = _make_provider(transport)
+    try:
+        all_result = await provider.search_all("course", limit=5)
+    finally:
+        await provider.close()
+
+    assert all_result.tracks[0].artist == "Увеличение продуктивности"
+    assert all_result.albums[0].artist == "Увеличение продуктивности"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        type_ = request.url.params.get("type")
+        if type_ == "track":
+            section = {"tracks": {"results": [AUDIOCOURSE_TRACK]}}
+        elif type_ == "album":
+            section = {
+                "albums": {
+                    "results": [
+                        {
+                            "id": 10935633,
+                            "title": "Увеличение продуктивности",
+                            "artists": [],
+                        }
+                    ]
+                }
+            }
+        else:
+            section = {"artists": {"results": []}}
+        return httpx.Response(200, json={"result": section}, request=request)
+
+    provider = _make_provider(httpx.MockTransport(handler))
+    try:
+        page = await provider.search_page(
+            "course", song_count=5, artist_count=0, album_count=5
+        )
+    finally:
+        await provider.close()
+
+    assert page.tracks[0].artist == "Увеличение продуктивности"
+    assert page.albums[0].artist == "Увеличение продуктивности"
