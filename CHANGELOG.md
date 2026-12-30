@@ -4,6 +4,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- Audiocourse/podcast tracks with empty Yandex `artists` no longer expose
+  `artist: ""` / `album_artist: null`: the mapper falls back to album artists,
+  then album title, then label name, then `Unknown Artist`; `artist_id` uses an
+  actual numeric Yandex artist ID when present and stays null otherwise.
+
 ## [0.6.5] - 2026-12-29
 
 ### Added

@@ -50,6 +50,7 @@ _KBPS_TO_BPS = 1000
 _BPS_BITRATE_THRESHOLD = 10_000
 _STREAM_QUALITY_CACHE_MAX_ENTRIES = 512
 _STREAM_SIZE_CACHE_MAX_ENTRIES = 512
+_UNKNOWN_ARTIST = "Unknown Artist"
 _CODEC_ALIASES: dict[str, str] = {"mpeg": "mp3"}
 
 # Preferred codec order for equal-bitrate ties. The bitrate target wins; the
@@ -528,6 +529,75 @@ class YandexProvider(MusicProvider):
         artist_id_str = str(artist_id)
         return artist_id_str if artist_id_str.isdigit() else None
 
+    @classmethod
+    def _artist_names(cls, artists: Any) -> str:
+        """Join non-empty artist names from a raw Yandex artist list."""
+        if not isinstance(artists, list):
+            return ""
+        names: list[str] = []
+        for artist in artists:
+            if not isinstance(artist, dict):
+                continue
+            name = artist.get("name")
+            if isinstance(name, str) and name.strip():
+                names.append(name.strip())
+        return ", ".join(names)
+
+    def _artist_id_from_list(self, artists: Any) -> str | None:
+        """First valid numeric Yandex artist ID in a raw artist list."""
+        if not isinstance(artists, list):
+            return None
+        for artist in artists:
+            if isinstance(artist, dict):
+                artist_id = self._artist_id(artist)
+                if artist_id is not None:
+                    return artist_id
+        return None
+
+    @staticmethod
+    def _label_name(raw: dict[str, Any]) -> str | None:
+        """First non-empty label name from a raw Yandex album dict."""
+        labels = raw.get("labels")
+        if not isinstance(labels, list) or not labels:
+            return None
+        first = labels[0]
+        name = first.get("name") if isinstance(first, dict) else first
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+        return None
+
+    @staticmethod
+    def _fallback_artist_label(*candidates: Any) -> str:
+        """Deterministic non-empty artist label for artist-less items."""
+        for candidate in candidates:
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        return _UNKNOWN_ARTIST
+
+    def _artist_fields_from_raw(
+        self,
+        raw_artists: Any,
+        album_artists: Any,
+        album: dict[str, Any],
+    ) -> tuple[str, str | None]:
+        """Resolve non-empty artist name and optional numeric ID.
+
+        Yandex audiocourse/podcast tracks carry ``artists: []`` and sometimes
+        album ``artists: []`` too; album authors sit on album ``artists`` when
+        present. When no artist entity exists at all, fall back to the album
+        title (stable course/book name), then label name, then
+        ``Unknown Artist``. Artist ID stays None when no numeric ID exists.
+        """
+        name = self._artist_names(raw_artists)
+        if name:
+            return name, self._artist_id_from_list(raw_artists)
+        album_artist_name = self._artist_names(album_artists)
+        if album_artist_name:
+            return album_artist_name, self._artist_id_from_list(album_artists)
+        return self._fallback_artist_label(
+            album.get("title"), self._label_name(album)
+        ), None
+
     def _first_artist(self, raw: dict[str, Any]) -> Artist | None:
         """Первый артист трека как Artist с реальным Yandex ID (None если нет)."""
         artists_raw = raw.get("artists", [])
@@ -625,9 +695,6 @@ class YandexProvider(MusicProvider):
         artists = raw.get("artists", [])
         if not isinstance(artists, list):
             artists = []
-        artist_name = ", ".join(
-            a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")
-        )
 
         albums = raw.get("albums", [])
         if not isinstance(albums, list):
@@ -642,15 +709,10 @@ class YandexProvider(MusicProvider):
         total_tracks = album.get("trackCount")
 
         album_artists = album.get("artists") or []
-        album_artist = (
-            album_artists[0].get("name")
-            if album_artists and isinstance(album_artists[0], dict)
-            else (
-                artists[0].get("name")
-                if artists and isinstance(artists[0], dict)
-                else None
-            )
+        artist_name, artist_id = self._artist_fields_from_raw(
+            artists, album_artists, album
         )
+        album_artist = self._artist_names(album_artists) or artist_name
 
         disclaimers = raw.get("disclaimers") or []
         explicit = raw.get("explicit")
@@ -664,8 +726,6 @@ class YandexProvider(MusicProvider):
         r128_tp = r128.get("tp") if isinstance(r128, dict) else None
         labels = album.get("labels") or []
 
-        first_artist = artists[0] if artists and isinstance(artists[0], dict) else None
-        artist_id = self._artist_id(first_artist) if first_artist is not None else None
         album_id_raw = album.get("id") if isinstance(album, dict) else None
         album_id = (
             str(album_id_raw)
@@ -747,13 +807,7 @@ class YandexProvider(MusicProvider):
     def _album_from_search(self, raw: dict[str, Any]) -> Album:
         """Convert an album from /search type=album to Album."""
         artists = raw.get("artists", [])
-        if not isinstance(artists, list):
-            artists = []
-        artist_name = ", ".join(
-            a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")
-        )
-        first = artists[0] if artists and isinstance(artists[0], dict) else None
-        artist_id = self._artist_id(first) if first is not None else None
+        artist_name, artist_id = self._artist_fields_from_raw(artists, [], raw)
         album_id = raw.get("id")
         return Album(
             id=f"{self.id}:{album_id}"
@@ -761,7 +815,7 @@ class YandexProvider(MusicProvider):
             else f"{self.id}:{raw.get('title', '')}",
             provider=self.id,
             title=raw.get("title", ""),
-            artist=artist_name or None,
+            artist=artist_name,
             artist_id=f"{self.id}:{artist_id}" if artist_id else None,
             year=raw.get("year"),
             genre=raw.get("genre"),
@@ -840,7 +894,7 @@ class YandexProvider(MusicProvider):
                             id=f"yandex:{album_id}",
                             provider=self.id,
                             title=album.get("title", ""),
-                            artist=artist_name if artists_raw else "",
+                            artist=track.artist,
                             year=album.get("year"),
                             cover_url=(
                                 f"yandex:cover:{cover_uri}" if cover_uri else None
@@ -1020,13 +1074,7 @@ class YandexProvider(MusicProvider):
     def _to_album(self, raw: dict[str, Any]) -> Album:
         """Преобразовать сырой ответ /albums/{id}/with-tracks в Album."""
         artists = raw.get("artists", [])
-        if not isinstance(artists, list):
-            artists = []
-        artist_name = ", ".join(
-            a.get("name", "") for a in artists if isinstance(a, dict) and a.get("name")
-        )
-        first = artists[0] if artists and isinstance(artists[0], dict) else None
-        artist_id = self._artist_id(first) if first is not None else None
+        artist_name, artist_id = self._artist_fields_from_raw(artists, [], raw)
         cover_url = self._cover_ref(self._cover_uri_from_raw(raw))
         album_title = raw.get("title", "")
 
@@ -1043,6 +1091,23 @@ class YandexProvider(MusicProvider):
                         continue
                     track = self._to_track(raw_track)
                     update: dict[str, Any] = {}
+                    raw_track_albums = raw_track.get("albums")
+                    embedded_album = (
+                        raw_track_albums[0]
+                        if isinstance(raw_track_albums, list)
+                        and raw_track_albums
+                        and isinstance(raw_track_albums[0], dict)
+                        else {}
+                    )
+                    track_has_artist = bool(
+                        self._artist_names(raw_track.get("artists"))
+                        or self._artist_names(embedded_album.get("artists"))
+                    )
+                    if not track_has_artist:
+                        update["artist"] = artist_name
+                        update["album_artist"] = artist_name
+                        if track.artist_id is None:
+                            update["artist_id"] = artist_id
                     if track.album is None:
                         update["album"] = album_title or None
                     if track.cover_url is None:
@@ -1062,7 +1127,7 @@ class YandexProvider(MusicProvider):
             id=f"{self.id}:{raw.get('id', '')}",
             provider=self.id,
             title=album_title,
-            artist=artist_name or None,
+            artist=artist_name,
             artist_id=f"{self.id}:{artist_id}" if artist_id else None,
             year=raw.get("year"),
             genre=raw.get("genre"),
