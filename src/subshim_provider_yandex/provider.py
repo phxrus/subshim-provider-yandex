@@ -621,7 +621,8 @@ class YandexProvider(MusicProvider):
         free-form ``ugcArtistName`` field. When no artist entity exists at
         all, fall back to the album title (stable course/book name), then
         label name, then ``Unknown Artist``. Artist ID stays None when no
-        numeric ID exists.
+        numeric ID exists; album ``labels[].id`` is a label entity, not an
+        artist ID, so it is never used as ``artist_id``.
         """
         name = self._artist_names(raw_artists)
         if name:
@@ -741,6 +742,10 @@ class YandexProvider(MusicProvider):
             albums = []
         album = next((item for item in albums if isinstance(item, dict)), {})
         meta_data = self._meta_data(raw)
+        # Album fields come only from the linked album entity or track
+        # metaData. Some catalog tracks (e.g. 50940521) have albums: [] and no
+        # metaData/ugcArtistName; album/album_id/track_number stay None rather
+        # than being guessed from artist albums or search results.
         raw_album_title = album.get("title")
         album_title = (
             raw_album_title

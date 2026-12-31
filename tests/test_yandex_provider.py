@@ -4208,8 +4208,12 @@ AUDIOCOURSE_TRACK = {
             "title": "Увеличение продуктивности",
             "type": "podcast",
             "metaType": "podcast",
+            "year": 2020,
+            "releaseDate": "2020-06-02T00:00:00+03:00",
             "artists": [],
             "labels": [{"id": 2615544, "name": "Яндекс Музыка"}],
+            "trackCount": 5,
+            "trackPosition": {"volume": 1, "index": 5},
             "shortDescription": "Курс медитаций для концентрации от FITMOST",
         }
     ],
@@ -4220,6 +4224,12 @@ AUDIOCOURSE_TRACK = {
 def test_to_track_audiocourse_fallback_artist_non_empty() -> None:
     provider = YandexProvider({"token": "t"})
     track = provider._to_track(AUDIOCOURSE_TRACK)
+    assert track.album == "Увеличение продуктивности"
+    assert track.album_id == "10935633"
+    assert track.track_number == 5
+    assert track.disc_number == 1
+    assert track.total_tracks == 5
+    assert track.year == 2020
     assert track.artist == "Увеличение продуктивности"
     assert track.artist_id is None
     assert track.album_artist == "Увеличение продуктивности"
@@ -4268,6 +4278,12 @@ async def test_get_track_audiocourse_artist_not_empty() -> None:
         await provider.close()
 
     assert track is not None
+    assert track.album == "Увеличение продуктивности"
+    assert track.album_id == "10935633"
+    assert track.track_number == 5
+    assert track.disc_number == 1
+    assert track.total_tracks == 5
+    assert track.year == 2020
     assert track.artist == "Увеличение продуктивности"
     assert track.artist_id is None
 
@@ -4408,9 +4424,30 @@ async def test_search_all_and_search_page_audiocourse_artists_not_empty() -> Non
     assert page.albums[0].artist == "Увеличение продуктивности"
 
 
-UGC_TRACK = {
+# Live shape for catalog track 50940521: artist entities are present, but
+# albums is empty and there is no metaData/ugcArtistName.
+ALBUM_LESS_TRACK = {
     "id": "50940521",
-    "title": "Welcome Back",
+    "title": "I Got 5 On It",
+    "version": "Tethered Mix from US",
+    "type": "music",
+    "available": False,
+    "artists": [
+        {"id": 2616084, "name": "Michael Abels"},
+        {"id": 36706, "name": "Luniz"},
+        {"id": 12866, "name": "Michael Marshall"},
+    ],
+    "albums": [],
+    "trackSharingFlag": "COVER_ONLY",
+    "trackSource": "OWN",
+    "error": "no-rights",
+}
+
+# Generic user-upload shape: albums is empty, but structured metaData and
+# ugcArtistName carry the album/position/artist fallback values.
+UGC_TRACK = {
+    "id": "1001",
+    "title": "User Upload",
     "artists": [],
     "albums": [],
     "metaData": {
@@ -4467,6 +4504,22 @@ def test_to_track_ugc_metadata_fallback() -> None:
     assert (no_artist.album, no_artist.artist) == ("Changes", "Changes")
 
 
+def test_to_track_album_less_catalog_track_keeps_album_fields_none() -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(ALBUM_LESS_TRACK)
+    assert track.title == "I Got 5 On It"
+    assert track.album is None
+    assert track.album_id is None
+    assert track.track_number is None
+    assert track.disc_number is None
+    assert track.total_tracks is None
+    assert track.year is None
+    assert track.genre is None
+    assert track.artist == "Michael Abels, Luniz, Michael Marshall"
+    assert track.artist_id == "2616084"
+    assert track.album_artist == "Michael Abels, Luniz, Michael Marshall"
+
+
 @pytest.mark.parametrize(
     "raw",
     [
@@ -4507,13 +4560,29 @@ def test_to_track_missing_or_malformed_metadata_keeps_none(
 async def test_get_track_ugc_metadata_fallback() -> None:
     provider = _make_provider(_make_transport({"result": [UGC_TRACK]}))
     try:
-        track = await provider.get_track("yandex:50940521")
+        track = await provider.get_track("yandex:1001")
     finally:
         await provider.close()
 
     assert track is not None
     assert (track.album, track.album_id) == ("Changes", None)
     assert (track.track_number, track.artist) == (12, "Vanilla Sky")
+
+
+@pytest.mark.asyncio
+async def test_get_track_album_less_catalog_track_keeps_album_fields_none() -> None:
+    provider = _make_provider(_make_transport({"result": [ALBUM_LESS_TRACK]}))
+    try:
+        track = await provider.get_track("yandex:50940521")
+    finally:
+        await provider.close()
+
+    assert track is not None
+    assert (track.album, track.album_id, track.track_number) == (None, None, None)
+    assert (track.artist, track.artist_id) == (
+        "Michael Abels, Luniz, Michael Marshall",
+        "2616084",
+    )
 
 
 def _isrc_track(raw_id: str, **extra: Any) -> dict[str, Any]:
