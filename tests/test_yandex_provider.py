@@ -4406,3 +4406,65 @@ async def test_search_all_and_search_page_audiocourse_artists_not_empty() -> Non
 
     assert page.tracks[0].artist == "Увеличение продуктивности"
     assert page.albums[0].artist == "Увеличение продуктивности"
+
+
+def _isrc_track(raw_id: str, **extra: Any) -> dict[str, Any]:
+    track: dict[str, Any] = {
+        "id": raw_id,
+        "title": f"Track {raw_id}",
+        "artists": [{"id": "a1", "name": "Artist One"}],
+        "albums": [],
+        "durationMs": 200000,
+    }
+    track.update(extra)
+    return track
+
+
+@pytest.mark.asyncio
+async def test_search_maps_isrc_from_raw_results() -> None:
+    raw = _isrc_track("1", isrc=" USRC17607839 ")
+    transport = _make_transport({"result": {"tracks": {"results": [raw]}}})
+    provider = _make_provider(transport)
+    try:
+        tracks = await provider.search("track", limit=5)
+    finally:
+        await provider.close()
+
+    assert [track.isrc for track in tracks] == ["USRC17607839"]
+
+
+@pytest.mark.asyncio
+async def test_get_track_maps_isrc() -> None:
+    raw = _isrc_track("2", isrc="GBAYE0601498")
+    transport = _make_transport({"result": [raw]})
+    provider = _make_provider(transport)
+    try:
+        track = await provider.get_track("2")
+    finally:
+        await provider.close()
+
+    assert track is not None
+    assert track.isrc == "GBAYE0601498"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({}, id="absent"),
+        pytest.param({"isrc": None}, id="none"),
+        pytest.param({"isrc": ""}, id="empty"),
+        pytest.param({"isrc": "   "}, id="whitespace"),
+    ],
+)
+async def test_isrc_absent_or_blank_maps_to_none(extra: dict[str, Any]) -> None:
+    raw = _isrc_track("3", **extra)
+    transport = _make_transport({"result": [raw]})
+    provider = _make_provider(transport)
+    try:
+        track = await provider.get_track("3")
+    finally:
+        await provider.close()
+
+    assert track is not None
+    assert track.isrc is None

@@ -567,6 +567,15 @@ class YandexProvider(MusicProvider):
         return None
 
     @staticmethod
+    def _isrc_from_raw(raw: dict[str, Any]) -> str | None:
+        """Trimmed ISRC from a raw Yandex track dict; None when absent/blank."""
+        value = raw.get("isrc")
+        if not isinstance(value, str):
+            return None
+        isrc = value.strip()
+        return isrc or None
+
+    @staticmethod
     def _fallback_artist_label(*candidates: Any) -> str:
         """Deterministic non-empty artist label for artist-less items."""
         for candidate in candidates:
@@ -769,6 +778,7 @@ class YandexProvider(MusicProvider):
             id=f"yandex:{raw.get('id', '')}",
             provider=self.id,
             title=raw.get("title", ""),
+            isrc=self._isrc_from_raw(raw),
             artist=artist_name,
             album=album_title,
             album_artist=album_artist,
