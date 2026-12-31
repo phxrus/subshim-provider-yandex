@@ -55,6 +55,21 @@ Yandex-specific: lyrics for plus-only tracks (and 404/empty responses) return `N
   `artist` and `album_artist` as track artists → album artists → album title →
   label name → `Unknown Artist`; `artist_id` is populated only from an actual
   numeric Yandex artist ID and is never synthesized.
+- **Album-less tracks and podcast metadata limits**: user-uploaded tracks can
+  return `albums: []` with a structured `metaData` object (`album`, `number`,
+  `volume`, `year`, `genre`) and optional `ugcArtistName`; the mapper uses those
+  fields and leaves `album_id` unset. Catalog track `50940521` ("I Got 5 On
+  It", "Tethered Mix from US") returns `albums: []` with no `metaData` or
+  `ugcArtistName`: its artists resolve to `Michael Abels, Luniz, Michael
+  Marshall` with `artist_id` `2616084`, while `album`, `album_id`, and
+  `track_number` stay `None` because Yandex exposes no linked album entity/ID
+  (artist albums and search do not contain it). Podcast episode `66853678`
+  resolves its album (`10935633`, "Увеличение продуктивности"), track number
+  `5`, disc `1`, track count `5`, year `2020`, and album-title artist fallback,
+  but `artist_id` stays `None`: track and album `artists` are empty and the
+  album `labels` entry (`Яндекс Музыка`, id `2615544`) is a label entity, not
+  an artist, so no numeric artist ID exists upstream. The provider never
+  synthesizes IDs or uses a label ID as an artist ID.
 - **Covers**: `coverUri` values like `avatars.yandex.net/get-music-content/.../%%`
   have `%%` expanded to the requested size and get an `https://` scheme/host.
   Artist `cover` objects from `/search` (`{"type", "uri", "prefix"}`) use their

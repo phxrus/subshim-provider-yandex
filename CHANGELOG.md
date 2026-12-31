@@ -4,6 +4,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- Documented and pinned the remaining upstream metadata limits for catalog
+  track `50940521` and podcast episode `66853678` (item 399). The mapper
+  continues to populate every field present upstream (`50940521`: artists and
+  numeric `artist_id`; `66853678`: album title/ID, track/disc number, track
+  count, year, and album-title artist fallback) and leaves fields `None` when
+  Yandex exposes no linked entity (`50940521`: album/albumId/track number;
+  `66853678`: artistId). Tests now use the live payload shapes for these IDs
+  while retaining generic `metaData`/`ugcArtistName` fallback coverage.
+
 ## [0.6.6] - 2026-12-31
 
 ### Added
