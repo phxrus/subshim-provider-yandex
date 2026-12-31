@@ -176,6 +176,14 @@ def _non_negative_int(value: Any) -> int | None:
     return number if number >= 0 else None
 
 
+def _non_empty_str(value: Any) -> str | None:
+    """Return a trimmed string from an API value, or None when blank."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
 def _default_bitrate_bps_for_codec(codec: str) -> int:
     """Fallback bitrate in bits/sec when the track API omits it."""
     if _is_lossless_codec(codec):
@@ -576,6 +584,19 @@ class YandexProvider(MusicProvider):
         return isrc or None
 
     @staticmethod
+    def _meta_data(raw: dict[str, Any]) -> dict[str, Any]:
+        """Track ``metaData`` object (camelCase/snake_case), {} when absent.
+
+        Yandex user-uploaded tracks omit ``albums`` and carry album title,
+        position, year, and genre in ``metaData`` (``yandex_music.MetaData``).
+        """
+        for key in ("metaData", "meta_data"):
+            value = raw.get(key)
+            if isinstance(value, dict):
+                return value
+        return {}
+
+    @staticmethod
     def _fallback_artist_label(*candidates: Any) -> str:
         """Deterministic non-empty artist label for artist-less items."""
         for candidate in candidates:
@@ -588,14 +609,19 @@ class YandexProvider(MusicProvider):
         raw_artists: Any,
         album_artists: Any,
         album: dict[str, Any],
+        *,
+        ugc_artist_name: str | None = None,
+        fallback_album_title: Any = None,
     ) -> tuple[str, str | None]:
         """Resolve non-empty artist name and optional numeric ID.
 
         Yandex audiocourse/podcast tracks carry ``artists: []`` and sometimes
         album ``artists: []`` too; album authors sit on album ``artists`` when
-        present. When no artist entity exists at all, fall back to the album
-        title (stable course/book name), then label name, then
-        ``Unknown Artist``. Artist ID stays None when no numeric ID exists.
+        present. User-uploaded tracks may expose the performer only in the
+        free-form ``ugcArtistName`` field. When no artist entity exists at
+        all, fall back to the album title (stable course/book name), then
+        label name, then ``Unknown Artist``. Artist ID stays None when no
+        numeric ID exists.
         """
         name = self._artist_names(raw_artists)
         if name:
@@ -603,8 +629,13 @@ class YandexProvider(MusicProvider):
         album_artist_name = self._artist_names(album_artists)
         if album_artist_name:
             return album_artist_name, self._artist_id_from_list(album_artists)
+        if ugc_artist_name:
+            return ugc_artist_name, None
         return self._fallback_artist_label(
-            album.get("title"), self._label_name(album)
+            fallback_album_title
+            if fallback_album_title is not None
+            else album.get("title"),
+            self._label_name(album),
         ), None
 
     def _first_artist(self, raw: dict[str, Any]) -> Artist | None:
@@ -708,20 +739,45 @@ class YandexProvider(MusicProvider):
         albums = raw.get("albums", [])
         if not isinstance(albums, list):
             albums = []
-        album = albums[0] if albums and isinstance(albums[0], dict) else {}
-        album_title = album.get("title")
+        album = next((item for item in albums if isinstance(item, dict)), {})
+        meta_data = self._meta_data(raw)
+        raw_album_title = album.get("title")
+        album_title = (
+            raw_album_title
+            if isinstance(raw_album_title, str) and raw_album_title.strip()
+            else _non_empty_str(meta_data.get("album"))
+        )
         cover_uri = self._cover_uri_from_raw(album) or self._cover_uri_from_raw(raw)
 
         pos = album.get("trackPosition") or {}
-        track_number = pos.get("index") if isinstance(pos, dict) else None
-        disc_number = pos.get("volume") if isinstance(pos, dict) else None
+        if not isinstance(pos, dict):
+            pos = {}
+        track_number = _positive_int(pos.get("index"))
+        if track_number is None:
+            track_number = _positive_int(meta_data.get("number"))
+        disc_number = _positive_int(pos.get("volume"))
+        if disc_number is None:
+            disc_number = _positive_int(meta_data.get("volume"))
         total_tracks = album.get("trackCount")
 
         album_artists = album.get("artists") or []
+        ugc_artist_name = _non_empty_str(raw.get("ugcArtistName")) or _non_empty_str(
+            raw.get("ugc_artist_name")
+        )
         artist_name, artist_id = self._artist_fields_from_raw(
-            artists, album_artists, album
+            artists,
+            album_artists,
+            album,
+            ugc_artist_name=ugc_artist_name,
+            fallback_album_title=album_title,
         )
         album_artist = self._artist_names(album_artists) or artist_name
+        year = album.get("year")
+        if year is None:
+            year = _positive_int(meta_data.get("year"))
+        genre = album.get("genre")
+        if not isinstance(genre, str) or not genre.strip():
+            genre = _non_empty_str(meta_data.get("genre"))
 
         disclaimers = raw.get("disclaimers") or []
         explicit = raw.get("explicit")
@@ -788,8 +844,8 @@ class YandexProvider(MusicProvider):
             track_number=track_number,
             disc_number=disc_number,
             total_tracks=total_tracks,
-            year=album.get("year"),
-            genre=album.get("genre"),
+            year=year,
+            genre=genre,
             cover_url=cover_url,
             explicit=explicit,
             extra={

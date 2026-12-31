@@ -4408,6 +4408,114 @@ async def test_search_all_and_search_page_audiocourse_artists_not_empty() -> Non
     assert page.albums[0].artist == "Увеличение продуктивности"
 
 
+UGC_TRACK = {
+    "id": "50940521",
+    "title": "Welcome Back",
+    "artists": [],
+    "albums": [],
+    "metaData": {
+        "album": "Changes",
+        "number": 12,
+        "volume": 2,
+        "year": 2007,
+        "genre": "Pop - Punk",
+    },
+    "ugcArtistName": "Vanilla Sky",
+    "trackSource": "UGC",
+}
+
+
+def test_to_track_populated_album_and_artists_lists() -> None:
+    provider = YandexProvider({"token": "t"})
+    raw = {
+        "id": "1",
+        "title": "Song",
+        "artists": [{"id": 100, "name": "Artist One"}],
+        "albums": [
+            {
+                "id": 200,
+                "title": "Album One",
+                "trackPosition": {"volume": 2, "index": 3},
+            }
+        ],
+        "metaData": {
+            "album": "Metadata Album",
+            "number": 4,
+            "volume": 1,
+            "year": 2018,
+            "genre": "Indie",
+        },
+    }
+    track = provider._to_track(raw)
+    assert (track.album, track.album_id) == ("Album One", "200")
+    assert (track.track_number, track.disc_number) == (3, 2)
+    assert (track.year, track.genre) == (2018, "Indie")
+    assert (track.artist, track.artist_id) == ("Artist One", "100")
+    assert track.album_artist == "Artist One"
+
+
+def test_to_track_ugc_metadata_fallback() -> None:
+    provider = YandexProvider({"token": "t"})
+    track = provider._to_track(UGC_TRACK)
+    assert (track.album, track.album_id) == ("Changes", None)
+    assert (track.track_number, track.disc_number) == (12, 2)
+    assert (track.year, track.genre) == (2007, "Pop - Punk")
+    assert (track.artist, track.artist_id) == ("Vanilla Sky", None)
+    assert track.album_artist == "Vanilla Sky"
+
+    no_artist = provider._to_track({**UGC_TRACK, "ugcArtistName": "   "})
+    assert (no_artist.album, no_artist.artist) == ("Changes", "Changes")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"id": "1", "title": "Mystery"},
+        {
+            "id": "2",
+            "title": "Malformed",
+            "artists": None,
+            "albums": None,
+            "metaData": "broken",
+            "ugcArtistName": 42,
+        },
+        {
+            "id": "3",
+            "title": "Blank",
+            "artists": [],
+            "albums": [],
+            "metaData": {"album": "  ", "number": 0, "genre": " "},
+            "ugcArtistName": "   ",
+        },
+    ],
+)
+def test_to_track_missing_or_malformed_metadata_keeps_none(
+    raw: dict[str, Any],
+) -> None:
+    track = YandexProvider({"token": "t"})._to_track(raw)
+    assert track.album is None
+    assert track.album_id is None
+    assert track.track_number is None
+    assert track.disc_number is None
+    assert track.year is None
+    assert track.genre is None
+    assert track.artist == "Unknown Artist"
+    assert track.artist_id is None
+
+
+@pytest.mark.asyncio
+async def test_get_track_ugc_metadata_fallback() -> None:
+    provider = _make_provider(_make_transport({"result": [UGC_TRACK]}))
+    try:
+        track = await provider.get_track("yandex:50940521")
+    finally:
+        await provider.close()
+
+    assert track is not None
+    assert (track.album, track.album_id) == ("Changes", None)
+    assert (track.track_number, track.artist) == (12, "Vanilla Sky")
+
+
 def _isrc_track(raw_id: str, **extra: Any) -> dict[str, Any]:
     track: dict[str, Any] = {
         "id": raw_id,

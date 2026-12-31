@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   (item 377).
 
 ### Fixed
+- Tracks with empty `albums` (item 389, #60), such as user-uploaded tracks, now
+  fall back to the track `metaData` object for album title, track number,
+  disc number, year, and genre, and to `ugcArtistName` for the artist name;
+  `album_id` stays `None` when the payload contains no album entity/ID.
 - Audiocourse/podcast tracks with empty Yandex `artists` no longer expose
   `artist: ""` / `album_artist: null`: the mapper falls back to album artists,
   then album title, then label name, then `Unknown Artist`; `artist_id` uses an
