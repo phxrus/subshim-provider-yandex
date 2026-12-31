@@ -4,6 +4,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- Yandex track metadata now maps the upstream track `isrc` string into
+  `Track.isrc` (trimmed; absent, empty, or whitespace-only values become
+  `None`) across search, track, album, playlist, and library responses
+  (item 377).
+
 ### Fixed
 - Audiocourse/podcast tracks with empty Yandex `artists` no longer expose
   `artist: ""` / `album_artist: null`: the mapper falls back to album artists,
