@@ -4,9 +4,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.7] - 2027-01-01
+
 ### Changed
 - Documented and pinned the remaining upstream metadata limits for catalog
-  track `50940521` and podcast episode `66853678` (item 399). The mapper
+  track `50940521` and podcast episode `66853678` (item 399, #62). The mapper
   continues to populate every field present upstream (`50940521`: artists and
   numeric `artist_id`; `66853678`: album title/ID, track/disc number, track
   count, year, and album-title artist fallback) and leaves fields `None` when

@@ -1070,7 +1070,7 @@ testkit = [
 
 [[package]]
 name = "subshim-provider-yandex"
-version = "0.6.6"
+version = "0.6.7"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
