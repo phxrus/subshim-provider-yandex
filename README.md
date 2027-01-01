@@ -120,7 +120,7 @@ The provider reads config from the subshim provider config dict:
 ## Quality mapping
 
 `open_stream(track_id, quality=...)` maps subshim's `Quality` enum to Yandex
-`/tracks/{id}/download-info` variants:
+`/get-file-info` and `/tracks/{id}/download-info` variants:
 
 | `Quality` | Target / codec | Selection | `content_type` |
 |---|---|---|---|
@@ -135,6 +135,11 @@ has no Plus or the track has no FLAC variant, the provider falls back to the
 best available MP3 instead of raising and signals the real delivery through
 `StreamHandle.content_type`. Equal-bitrate ties prefer AAC for `LOW`/`MEDIUM`
 and MP3 for `HIGH`.
+
+The primary `/get-file-info` request always asks for `lossless`/`flac,mp3`
+(free-token full tracks). For lossy targets it is accepted only for a lossy
+codec at the target bitrate; otherwise selection falls back to preference-aware
+`/tracks/{id}/download-info`. `LOSSLESS` keeps the file-info path.
 
 Encrypted FLAC variants are decrypted with AES-CTR: the hex-encoded `key` from
 download-info (reference `encraw` shape) with a zero 16-byte counter, or a
