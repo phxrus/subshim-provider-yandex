@@ -874,18 +874,40 @@ def _download_info(
     return info
 
 
+def _file_info_result(codec: str, bitrate: int) -> dict[str, Any]:
+    return {
+        "url": f"https://cdn.example/file-info.{codec}",
+        "quality": "lossless",
+        "codec": codec,
+        "bitrate": bitrate,
+        "transport": "raw",
+    }
+
+
 def _make_stream_transport(
     download_infos: list[dict[str, Any]],
     *,
     dl_bytes: bytes = b"stream-bytes",
     dl_status: int = 200,
     requested: list[str] | None = None,
+    file_info: dict[str, Any] | None = None,
 ) -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
-        if "/download-info" in str(request.url):
+        url = str(request.url)
+        if "/get-file-info" in url:
+            if requested is not None:
+                requested.append(url)
+            if file_info is not None:
+                return httpx.Response(
+                    200, json={"result": {"downloadInfo": file_info}}, request=request
+                )
+            return httpx.Response(200, content=dl_bytes, request=request)
+        if "/download-info" in url:
+            if requested is not None:
+                requested.append(url)
             return httpx.Response(200, json={"result": download_infos}, request=request)
         if requested is not None:
-            requested.append(str(request.url))
+            requested.append(url)
         return httpx.Response(dl_status, content=dl_bytes, request=request)
 
     return httpx.MockTransport(handler)
@@ -1173,6 +1195,137 @@ async def test_open_stream_uses_configured_quality_when_unset() -> None:
 def test_unknown_configured_quality_raises() -> None:
     with pytest.raises(ValueError, match="Unknown Yandex quality"):
         YandexProvider({"token": "t", "extra": {"quality": "NOT_A_CODEC"}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "expected_link", "uses_download_info"),
+    [
+        pytest.param("MP3_128", "https://cdn.example/128.mp3", True, id="mp3-128"),
+        pytest.param(
+            "MP3_320",
+            "https://cdn.example/file-info.mp3",
+            False,
+            id="mp3-320",
+        ),
+    ],
+)
+async def test_open_stream_file_info_honors_configured_quality(
+    configured: str, expected_link: str, uses_download_info: bool
+) -> None:
+    """Item 417 regression: MP3_128 vs MP3_320 differ on the primary path."""
+    requested: list[str] = []
+    transport = _make_stream_transport(
+        [
+            _download_info("mp3", 128, "https://cdn.example/128.mp3"),
+            _download_info("mp3", 320, "https://cdn.example/320.mp3"),
+        ],
+        dl_bytes=b"audio",
+        requested=requested,
+        file_info=_file_info_result("mp3", 320),
+    )
+    provider = _make_stream_provider(transport, {"quality": configured})
+
+    try:
+        handle = await provider.open_stream("yandex:1")
+    finally:
+        await provider.close()
+
+    assert [chunk async for chunk in handle] == [b"audio"]
+    assert handle.content_type == "audio/mpeg"
+    assert "/get-file-info" in requested[0]
+    assert requested[-1] == expected_link
+    assert any("/download-info" in url for url in requested) is uses_download_info
+
+
+@pytest.mark.asyncio
+async def test_open_stream_rejects_lossless_file_info_for_lossy_target() -> None:
+    requested: list[str] = []
+    transport = _make_stream_transport(
+        [
+            _download_info("aac", 192, "https://cdn.example/192.aac"),
+            _download_info("mp3", 320, "https://cdn.example/320.mp3"),
+        ],
+        dl_bytes=b"audio",
+        requested=requested,
+        file_info=_file_info_result("flac", 1411),
+    )
+    provider = _make_stream_provider(transport)
+
+    try:
+        handle = await provider.open_stream("yandex:1", quality=Quality.HIGH)
+    finally:
+        await provider.close()
+
+    assert handle.content_type == "audio/mpeg"
+    assert requested[-1] == "https://cdn.example/320.mp3"
+    assert any("/download-info" in url for url in requested)
+
+
+@pytest.mark.asyncio
+async def test_open_stream_file_info_flac_preserved_for_lossless() -> None:
+    requested: list[str] = []
+    transport = _make_stream_transport(
+        [_download_info("mp3", 320, "https://cdn.example/320.mp3")],
+        dl_bytes=b"fLaC-stream",
+        requested=requested,
+        file_info=_file_info_result("flac", 1411),
+    )
+    provider = _make_stream_provider(transport)
+
+    try:
+        handle = await provider.open_stream("yandex:1", quality=Quality.LOSSLESS)
+    finally:
+        await provider.close()
+
+    assert [chunk async for chunk in handle] == [b"fLaC-stream"]
+    assert handle.content_type == "audio/flac"
+    assert requested[-1] == "https://cdn.example/file-info.flac"
+    assert not any("/download-info" in url for url in requested)
+
+
+@pytest.mark.parametrize(
+    ("name", "lossless", "target", "first_codec"),
+    [
+        ("AAC_64", False, 64, "aac-mp4"),
+        ("AAC_192", False, 192, "aac-mp4"),
+        ("AAC_256", False, 256, "aac-mp4"),
+        ("MP3_128", False, 128, "mp3"),
+        ("MP3_192", False, 192, "mp3"),
+        ("MP3_256", False, 256, "mp3"),
+        ("MP3_320", False, 320, "mp3"),
+        ("FLAC", True, None, "flac"),
+        ("LOSSLESS", True, None, "flac"),
+    ],
+)
+def test_quality_name_maps_to_preference(
+    name: str, lossless: bool, target: int | None, first_codec: str
+) -> None:
+    from subshim_provider_yandex.provider import _preference_from_quality_name
+
+    preference = _preference_from_quality_name(name)
+    assert preference.lossless is lossless
+    assert preference.target_bitrate_kbps == target
+    assert preference.codec_priority[0] == first_codec
+
+
+def test_request_quality_precedes_configured_quality() -> None:
+    from subshim_provider_yandex.provider import (
+        _QUALITY_PREFERENCES,
+        _preference_for_quality,
+        _preference_from_quality_name,
+    )
+
+    assert (
+        _preference_for_quality(Quality.HIGH, "AAC_64")
+        == _QUALITY_PREFERENCES[Quality.HIGH]
+    )
+    assert _preference_for_quality(Quality.LOSSLESS, "MP3_128") == (
+        _preference_from_quality_name("FLAC")
+    )
+    configured = _preference_from_quality_name("AAC_64")
+    assert _preference_for_quality(None, "AAC_64") == configured
+    assert _preference_for_quality(Quality.UNKNOWN, "AAC_64") == configured
 
 
 # --- Y1: _file_info_request always requests lossless/flac+mp3 ----------------

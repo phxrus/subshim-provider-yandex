@@ -378,6 +378,28 @@ def _file_info_request(
     return "lossless", ["flac", "mp3"]
 
 
+def _file_info_satisfies_preference(
+    variant: dict[str, Any], preference: _QualityPreference
+) -> bool:
+    """True when a /get-file-info variant honors the resolved quality preference.
+
+    LOSSLESS is a request, not a mandate (ADR-0020): the full-track file-info
+    response is accepted for lossless (flac when available, otherwise the
+    upstream lossy upgrade). For lossy targets the variant must be a lossy codec
+    at the target bitrate; otherwise the caller falls back to the
+    preference-aware download-info selection.
+    """
+    if preference.lossless:
+        return True
+    codec = _canonical_codec(variant.get("codec"))
+    if not codec or _is_lossless_codec(codec):
+        return False
+    target = preference.target_bitrate_kbps
+    if target is None:
+        return False
+    return _bitrate_kbps(variant) == target
+
+
 def _decode_encryption_blob(value: str, *, what: str) -> bytes:
     """Decode a hex or base64 encryption key/IV value."""
     text = value.strip()
@@ -1292,6 +1314,8 @@ class YandexProvider(MusicProvider):
             return None
         if not isinstance(info, dict) or not info.get("url"):
             return None
+        if not _file_info_satisfies_preference(info, preference):
+            return None
         variant = dict(info)
         variant["directLink"] = variant["url"]
         return variant
@@ -1313,8 +1337,9 @@ class YandexProvider(MusicProvider):
         Зашифрованный поток расшифровывается AES-CTR (zero IV, hex key).
 
         Сначала пробуем подписанный /get-file-info (полный трек на
-        бесплатном токене); если эндпоинт не отдал url — откат на легаси
-        /tracks/{id}/download-info.
+        бесплатном токене); вариант принимается только если он соответствует
+        preference (для lossy — lossy-кодек с целевым битрейтом); иначе и при
+        отсутствии url — откат на легаси /tracks/{id}/download-info.
 
         Optional ``range_header`` forwards a single Range request to the
         upstream direct link and relays 206/416 metadata via dynamic
