@@ -4,12 +4,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.8] - 2027-01-02
+
 ### Fixed
 - Yandex quality selection now honors `SUBSHIM_YANDEX_QUALITY` and the
   requested `open_stream` quality on the primary `/get-file-info` path: lossy
-  targets accept only a lossy variant at the target bitrate and otherwise fall
-  back to preference-aware `/tracks/{id}/download-info`; `LOSSLESS` keeps the
-  file-info path (item 417, #64).
+  targets require an exact target codec and bitrate match and otherwise fall
+  back to preference-aware `/tracks/{id}/download-info`; `LOSSLESS` accepts the
+  file-info variant per ADR-0020 (item 417, #64). Covered by mocked-HTTP tests
+  only; live lossy behavior is unverified.
 
 ## [0.6.7] - 2027-01-01
 
